@@ -1,0 +1,494 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --canvas: #ececee; --ink: #2563eb; --warn: #e5484d; --bar: #dcdce0; --surface: #f4f4f6; --surface-line: #e2e2e6; --skel-bg: #fafafa; }
+  html, body { margin: 0; background: var(--canvas); }
+  #frame { position: relative; width: 1440px; height: 1080px; overflow: hidden; background: var(--canvas); font-family: -apple-system, "SF Pro Text", "Inter", system-ui, sans-serif; }
+  #rulers { position: absolute; inset: 0; width: 1440px; height: 1080px; z-index: 5; pointer-events: none; }
+  #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  #win { position: absolute; left: 0; top: 0; overflow: hidden; border-radius: 12px; background: var(--skel-bg);
+         box-shadow: 0 0 0 1px rgba(0,0,0,0.06), 0 2px 4px rgba(0,0,0,0.04), 0 24px 60px rgba(0,0,0,0.10); }
+  .plate { position: absolute; left: 0; top: 0; }
+  .layer { position: absolute; inset: 0; }
+  .sk { position: absolute; box-sizing: border-box; }
+  .sk.text { background: var(--bar); border-radius: 4px; }
+  .sk.media { background: #e3e3e7; border-radius: 6px; }
+  .sk.surface { background: var(--surface); border: 1px solid var(--surface-line); }
+  .piece { position: absolute; background-repeat: no-repeat; transform-origin: 50% 50%; }
+  .state { position: absolute; background-repeat: no-repeat; -webkit-mask-composite: source-in; mask-composite: intersect; }
+  .scan { position: absolute; top: 0; width: 1.5px; background: var(--ink); opacity: 0; }
+  #ann { position: absolute; inset: 0; z-index: 6; pointer-events: none; }
+  #ann svg { position: absolute; inset: 0; overflow: visible; }
+  .pill { position: absolute; display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px 0 8px; border-radius: 10px; background: var(--ink); color: #fff;
+          font-size: 22px; font-weight: 550; letter-spacing: -0.01em; white-space: nowrap; box-shadow: 0 2px 10px rgba(37,99,235,0.28); }
+  .pill .n { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; background: #fff; color: var(--ink); font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .pill.warn { background: var(--warn); box-shadow: 0 2px 10px rgba(229,72,77,0.28); padding: 0 14px; }
+  .pill.label { background: rgba(24,24,27,0.9); box-shadow: none; padding: 0 18px; height: 44px; border-radius: 22px; font-size: 22px; }
+  #cursor { position: absolute; width: 30px; height: 30px; transform-origin: 4px 3px; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.35)); }
+  #ring { position: absolute; border-radius: 50%; border: 2.5px solid var(--ink); }
+</style>
+</head>
+<body>
+<div id="frame">
+  <div id="world"><div id="win">
+    <div id="skel" class="layer"></div>
+    <div id="plates" class="layer"></div>
+    <div id="pieces" class="layer"></div>
+    <div id="states" class="layer"></div>
+    <div id="scans" class="layer"></div>
+  </div></div>
+  <canvas id="rulers" width="2880" height="2160"></canvas>
+  <div id="ann">
+    <svg id="lines" width="1440" height="1080"></svg>
+    <div id="ring"></div>
+    <svg id="cursor" viewBox="0 0 22 22"><path d="M3 2 L3 18 L7.5 14 L10.5 20.5 L13.2 19.3 L10.3 13 L16.5 13 Z" fill="#111" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/></svg>
+  </div>
+</div>
+<script>
+// ===== Engine. A story (story.js) calls story(options, (v) => { ... }) and writes the timeline with v.
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, p) => a + (b - a) * p;
+const span = (t, start, dur) => (dur <= 0 ? (t >= start ? 1 : 0) : clamp((t - start) / dur));
+function bezier(x1, y1, x2, y2) {
+  const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx, cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
+  const sx = (t) => ((ax * t + bx) * t + cx) * t, sy = (t) => ((ay * t + by) * t + cy) * t, dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+  return (x) => { if (x <= 0) return 0; if (x >= 1) return 1; let t = x; for (let i = 0; i < 8; i++) { const d = dx(t); if (Math.abs(d) < 1e-6) break; t -= (sx(t) - x) / d; } return sy(clamp(t)); };
+}
+const EASE = { move: bezier(0.65, 0, 0.35, 1), out: bezier(0.23, 1, 0.32, 1), in: bezier(0.55, 0, 1, 0.45) };
+const smooth = (a, b, p) => { const x = clamp((p - a) / (b - a)); return x * x * (3 - 2 * x); };
+const rectLerp = (a, b, p) => ({ x: lerp(a.x, b.x, p), y: lerp(a.y, b.y, p), w: lerp(a.w, b.w, p), h: lerp(a.h, b.h, p) });
+const center = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+const union = (a, b) => { const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y); return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y }; };
+const contains = (o, i) => i.x >= o.x - 1 && i.y >= o.y - 1 && i.x + i.w <= o.x + o.w + 1 && i.y + i.h <= o.y + o.h + 1;
+const el = (parent, tag, cls) => { const e = document.createElement(tag); if (cls) e.className = cls; parent.appendChild(e); return e; };
+const NS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); document.getElementById("lines").appendChild(e); return e; };
+const setAttrs = (e, o) => { for (const k in o) e.setAttribute(k, o[k]); };
+
+const SHOTS = window.SHOTS ?? {};
+const FRAME = { w: 1440, h: 1080, ruler: 22 };
+const FC = { x: FRAME.ruler + (FRAME.w - FRAME.ruler) / 2, y: FRAME.ruler + (FRAME.h - FRAME.ruler) / 2 };
+const drawers = [];          // (t) => void, called in order every frame
+let END = 0, VW = 1440, VH = 900, cam = null, NOW = 0;
+
+function story(opts, write) {
+  try {
+    const before = SHOTS[opts.before ?? "old"], after = SHOTS[opts.after ?? "new"];
+    if (!before || !after) throw new Error(`missing shots ${opts.before ?? "old"} / ${opts.after ?? "new"}: capture them first`);
+    VW = before.viewport.w; VH = before.viewport.h;
+    const v = makeTimeline(opts, before, after);
+    write(v);
+    v.finish();
+    window.STAGE_READY = Promise.all([...document.images].map((i) => i.decode().catch(() => {}))).then(() => { window.STAGE_READY = true; });
+  } catch (error) { window.STAGE_ERROR = String(error.stack ?? error); }
+}
+
+function makeTimeline(opts, before, after) {
+  const B = opts.before ?? "old", A = opts.after ?? "new";
+  const win = document.getElementById("win");
+  win.style.width = VW + "px"; win.style.height = VH + "px";
+  let T = 0, number = 0, claimNumbers = new Map(), actCallouts = null, actStates = null, actN = null, actStart = null;
+  const marks = []; const mark = (what) => marks.push({ t: +T.toFixed(2), what });
+  window.STAGE_MARKS = marks;
+  const at = () => T;
+  const advance = (end) => { T = Math.max(T, end); END = Math.max(END, T); };
+
+  // ---- refs: "new:dashboard", "wallet:@popover", [refs] (union), or {x,y,w,h}
+  const rect = (ref) => {
+    if (Array.isArray(ref)) return ref.map(rect).reduce(union);
+    if (typeof ref === "object") return ref;
+    const [shot, id] = ref.includes(":") ? ref.split(":") : [A, ref];
+    const r = SHOTS[shot]?.pieces?.[id];
+    if (!r) throw new Error(`unknown rect ${ref}`);
+    return r;
+  };
+
+  // ---- camera: framing is computed from rects; a move between two framings is a zoom about the
+  // one point both framings share, so it never slides and zooms at the same time
+  const FULL = { cx: VW / 2, cy: VH / 2, z: Math.min((FRAME.w - FRAME.ruler) * 0.9 / VW, (FRAME.h - FRAME.ruler) * 0.86 / VH) };
+  const legs = [];
+  const frameFor = (r, margin, maxZoom) => {
+    const z = clamp(Math.min((FRAME.w - FRAME.ruler) / (r.w * (1 + 2 * margin)), (FRAME.h - FRAME.ruler) / (r.h * (1 + 2 * margin))), FULL.z, maxZoom);
+    // when zoomed in, the view stays inside the page: a target at an edge sits at the frame's edge,
+    // not in the middle of empty canvas
+    const c = center(r), hw = (FRAME.w - FRAME.ruler) / 2 / z, hh = (FRAME.h - FRAME.ruler) / 2 / z, m = 24 / z;
+    const cx = hw * 2 >= VW ? VW / 2 : clamp(c.x, hw - m, VW - hw + m);
+    const cy = hh * 2 >= VH ? VH / 2 : clamp(c.y, hh - m, VH - hh + m);
+    return { cx, cy, z };
+  };
+  const camAt = (t) => {
+    let c = FULL;
+    for (const leg of legs) {
+      if (t < leg.t) break;
+      const p = EASE.move(span(t, leg.t, leg.dur)), a = leg.from, b = leg.to;
+      if (Math.abs(a.z - b.z) < 1e-4) c = { cx: lerp(a.cx, b.cx, p), cy: lerp(a.cy, b.cy, p), z: a.z };
+      else {
+        const z = a.z * Math.pow(b.z / a.z, p);
+        const px = (a.cx * a.z - b.cx * b.z) / (a.z - b.z), py = (a.cy * a.z - b.cy * b.z) / (a.z - b.z);
+        c = { cx: px - (px - a.cx) * a.z / z, cy: py - (py - a.cy) * a.z / z, z };
+      }
+    }
+    return c;
+  };
+  const P = (x, y) => ({ x: FC.x + (x - cam.cx) * cam.z, y: FC.y + (y - cam.cy) * cam.z });
+
+  // ---- plates: real pixels. Each scan reveals a plate inside a rect, left to right.
+  const platesEl = document.getElementById("plates"), scansEl = document.getElementById("scans");
+  const plateImg = (src) => { const i = el(platesEl, "img", "plate"); i.src = src; i.style.width = VW + "px"; i.style.height = VH + "px"; return i; };
+  const oldPlate = plateImg(`${B}.clean.png`);
+  const scans = [];   // {t, dur, r, kind: "hide-old" | "show-new", img}
+  const scanX = (s, t) => s.r.x + EASE.move(span(t, s.t, s.dur)) * s.r.w;
+
+  // ---- skeleton: grey bars of every text line, image and surface, paired between the two layouts
+  const skel = document.getElementById("skel");
+  const items = [];
+  const occ = (list, f) => { const c = {}; return list.map((x) => { const k = f(x); c[k] = (c[k] ?? 0) + 1; return { ...x, key: `${k}#${c[k]}` }; }); };
+  const pair = (kind, olds, news) => {
+    const byKey = new Map(news.map((n) => [n.key, n])), used = new Set();
+    for (const o of olds) { const n = byKey.get(o.key); if (n) used.add(o.key); items.push({ kind, a: o, b: n ?? null }); }
+    for (const n of news) if (!used.has(n.key)) items.push({ kind, a: null, b: n });
+  };
+  const bigSurface = (s) => s.w >= VW * 0.95 && s.h >= VH * 0.95;
+  pair("surface", occ(before.surfaces.filter((s) => !bigSurface(s)), (s) => s.slot), occ(after.surfaces.filter((s) => !bigSurface(s)), (s) => s.slot));
+  pair("media", occ(before.media, (m) => m.key), occ(after.media, (m) => m.key));
+  pair("text", before.text, after.text);
+  for (const it of items) {
+    const r = it.a ?? it.b, e = el(skel, "div", `sk ${it.kind}`);
+    if (it.kind === "surface") e.style.borderRadius = (r.radius ?? 0) + "px";
+    if (it.kind === "media" && r.round) e.style.borderRadius = "50%";
+    it.el = e; it.t = Infinity; it.dur = 1;
+  }
+  // rigid groups: everything inside the largest matched surface moves on that surface's clock
+  const matchedSurfaces = items.filter((i) => i.kind === "surface" && i.a && i.b).sort((p, q) => q.a.w * q.a.h - p.a.w * p.a.h);
+  for (const it of items) {
+    const ref = it.a ?? it.b;
+    const group = matchedSurfaces.find((s) => s !== it && contains(it.a ? s.a : s.b, ref));
+    it.waveRef = group ? group.a : ref;
+  }
+  const barRect = (it, r) => it.kind !== "text" ? r : { x: r.x, y: r.y + r.h * 0.22, w: r.w, h: Math.max(6, r.h * 0.56) };
+  drawers.push((t) => {
+    for (const it of items) {
+      const p = EASE.move(span(t, it.t, it.dur));
+      let r, op;
+      if (it.a && it.b) { r = rectLerp(it.a, it.b, p); op = 1; }
+      else if (it.a) { r = it.a; op = 1 - smooth(0, 0.45, p); }
+      else { r = it.b; op = smooth(0.5, 1, p); }
+      r = barRect(it, r);
+      Object.assign(it.el.style, { left: r.x + "px", top: r.y + "px", width: r.w + "px", height: r.h + "px", opacity: op });
+    }
+  });
+
+  // ---- pieces: each captured alone on transparent, one element per piece and side
+  const piecesEl = document.getElementById("pieces");
+  const pieceEl = (shot, id) => {
+    const r = SHOTS[shot].pieces[id], e = el(piecesEl, "div", "piece");
+    Object.assign(e.style, { width: r.w + "px", height: r.h + "px", backgroundImage: `url(${shot}.piece.${id}.png)`, backgroundSize: "100% 100%" , zIndex: String(r.order ?? 0) });
+    return { e, r, ctl: null, arrivals: [] };
+  };
+  const P_OLD = {}, P_NEW = {};
+  for (const id of Object.keys(before.pieces)) if (!id.startsWith("@") && before.pieces[id]) P_OLD[id] = pieceEl(B, id);
+  for (const id of Object.keys(after.pieces)) if (!id.startsWith("@") && after.pieces[id]) P_NEW[id] = pieceEl(A, id);
+  const anchorOf = (r, other, how) => (how === "text" || (!how && r.text && other.text)) ? { x: r.text.x, y: r.text.y + r.text.h } : how === "tl" ? { x: r.x, y: r.y } : center(r);
+  const place = (p, x, y, op, scale = 1, filter = "none") => {
+    // something landed in this piece: a short pop
+    const pulse = p.arrivals.reduce((k, q) => { const u = span(NOW, q, 0.3); return u > 0 && u < 1 ? k * (1 + 0.14 * Math.sin(Math.PI * u)) : k; }, 1);
+    Object.assign(p.e.style, { left: x + "px", top: y + "px", opacity: op, transform: `scale(${scale * pulse})`, filter });
+  };
+  // an old piece whose move comes in a later act waits dimmed once the x-ray has passed it,
+  // so it reads as "coming up", not as a leftover
+  // it wakes when its own act starts (or just before it moves, outside an act)
+  const waiting = (p, t, wake) => {
+    const s = scans.find((q) => q.kind === "hide-old");
+    if (!s || t >= wake || scanX(s, t) < p.r.x + p.r.w / 2) return { k: 1, filter: "none" };
+    const dim = smooth(s.t + s.dur, s.t + s.dur + 0.3, t) * (1 - smooth(wake - 0.3, wake, t));
+    return { k: 1 - 0.55 * dim, filter: `grayscale(${dim})` };
+  };
+
+  // ---- states: an interaction's result, cut with soft edges from that state's screenshot
+  const statesEl = document.getElementById("states");
+
+  // ---- annotations (frame space: one size at every zoom)
+  const ann = document.getElementById("ann"), ring = document.getElementById("ring"), cursorEl = document.getElementById("cursor");
+  const pill = (html, cls = "") => { const e = document.createElement("div"); e.className = "pill " + cls; e.innerHTML = html; ann.insertBefore(e, ring); return e; };
+  const notes = [];
+  const label = pill("Before", "label");
+  const cursorKeys = [];   // {t, at: {x,y} page}
+  const clicks = [];
+
+  const v = {
+    // wait on the cursor
+    hold(s) { advance(T + s); return v; },
+    // run several ops from the same moment; the cursor moves to the latest end
+    together(fn) { const start = T; let end = T; const run = (op) => { T = start; op(); end = Math.max(end, T); }; fn((op) => run(op)); T = end; return v; },
+    // one act: its callouts are cleared when it ends
+    act(fn, { n } = {}) { mark(`act${n ? " " + n : ""}`); actN = n ?? null; actStart = T; actCallouts = []; actStates = []; fn(); actN = null; actStart = null; const t0 = T; actCallouts.forEach((c) => (c.hide = t0)); actStates.forEach((s) => { if (s.shut === null) s.shut = t0 + 0.15; }); actCallouts = actStates = null; advance(T + 0.25); return v; },
+
+    camera(target, { dur = 0.9, margin = 0.1, maxZoom = 2.4 } = {}) {
+      const to = target === "full" ? FULL : frameFor(rect(target), margin, maxZoom);
+      const from = legs.length ? legs[legs.length - 1].to : FULL;
+      if (Math.abs(from.cx - to.cx) < 2 && Math.abs(from.cy - to.cy) < 2 && Math.abs(from.z - to.z) < 0.02) return v;   // already there: costs no time
+      mark(`camera ${Array.isArray(target) ? target.join(",") : typeof target === "string" ? target : "rect"}`);
+      legs.push({ t: T, dur, from, to });
+      advance(T + dur); return v;
+    },
+
+    // the old page turns into its skeleton, left to right
+    xray({ dur = 0.9 } = {}) { mark("xray"); scans.push({ t: T, dur, r: { x: 0, y: 0, w: VW, h: VH }, kind: "hide-old" }); advance(T + dur); return v; },
+    // the new page in real color, inside a rect (default: all of it)
+    reveal(target, { dur = 0.9 } = {}) {
+      if (!target) v.camera("full", { dur: 0.7 });   // the whole new page is revealed in a full shot
+      const r = target ? rect(target) : { x: 0, y: 0, w: VW, h: VH };
+      const img = plateImg(`${A}.clean.png`); platesEl.appendChild(img); mark(target ? "reveal (part)" : "reveal");
+      scans.push({ t: T, dur, r, kind: "show-new", img }); advance(T + dur); return v;
+    },
+
+    // skeleton reflow from old to new layout, as a wave from the top left
+    reflow({ dur = 0.7, wave = 0.3 } = {}) {
+      const t0 = T;
+      for (const it of items) if (it.t === Infinity) { it.t = t0 + ((it.waveRef.x + it.waveRef.y) / (VW + VH)) * wave; it.dur = dur; }
+      advance(t0 + dur + wave); return v;
+    },
+    // one skeleton surface becomes another (a sidebar panel becoming a top bar)
+    reshape(fromRef, toRef, { dur = 0.6 } = {}) {
+      const a = rect(fromRef.includes(":") ? fromRef : `${B}:${fromRef}`), b = rect(toRef);
+      const e = el(skel, "div", "sk surface"); Object.assign(e.style, { background: "#f2f2f4", border: "0", boxShadow: "inset -1px -1px 0 #e2e2e6" });
+      const it = { kind: "surface", a, b, el: e, t: T, dur, waveRef: a };
+      items.unshift(it); skel.insertBefore(e, skel.firstChild);
+      for (const other of items) if (other !== it && other.kind === "surface" && ((other.a && contains(a, other.a) && contains(other.a, a)) || (other.b && contains(b, other.b) && contains(other.b, b)))) other.el.remove();
+      // what the old panel held goes with it
+      for (const other of items) if (other !== it && other.a && !other.b && contains(a, other.a)) { other.t = T; other.dur = dur; }
+      advance(T + dur); return v;
+    },
+
+    // pieces: [{ id, kind: "morph" | "fold" | "enter", into, anchor }] or { group: [ids], into }
+    move(rows, { dur = 0.6, stagger = 0.05 } = {}) {
+      mark(`move ${rows.map((r) => r.id ?? `[${r.group}]`).join(",")}`);
+      const t0 = T; let end = T, landed = T;
+      rows.forEach((row, i) => {
+        // an enter waits for what it holds: it starts when the row before it has landed
+        const t = row.kind === "enter" ? landed : t0 + i * stagger;
+        const wake = actStart ?? t;
+        if (row.group) {
+          const members = row.group.map((id) => P_OLD[id]), target = P_NEW[row.into] ?? null, tr = rect(row.into), head = members[0].r;
+          members.forEach((m, k) => (m.ctl = (tt) => {
+            const p = span(tt, t, dur * 1.5), g = EASE.move(span(p, 0, 0.4)), f = EASE.move(span(p, 0.4, 1));
+            const gx = lerp(m.r.x, head.x, g), gy = lerp(m.r.y, head.y + k * 4, g);
+            const c0 = { x: gx + m.r.w / 2, y: gy + m.r.h / 2 }, cb = center(tr);
+            const c = { x: lerp(c0.x, cb.x, f), y: lerp(c0.y, cb.y, f) };
+            const w = waiting(m, tt, wake);
+            // the others merge into the first while they gather, so one piece travels, not a pile of text
+            const merge = k === 0 ? 1 : 1 - smooth(0.15, 0.4, p);
+            place(m, c.x - m.r.w / 2, c.y - m.r.h / 2, (1 - smooth(0.8, 1, p)) * merge * w.k, lerp(1, 0.12, EASE.in(f)), w.filter);
+          }));
+          if (target) target.arrivals.push(t + dur * 1.5);
+          if (target && !target.ctl) { const at = t + dur * 1.4; target.ctl = (tt) => { const q = EASE.out(span(tt, at, 0.3)); place(target, target.r.x, target.r.y, q, lerp(0.9, 1, q)); }; }
+          end = Math.max(end, t + dur * 1.5); landed = t + dur * 1.5;
+        } else if (row.kind === "fold") {
+          const m = P_OLD[row.id], tr = rect(row.into), target = P_NEW[row.into] ?? null;
+          if (!m) throw new Error(`no old piece ${row.id}`);
+          m.ctl = (tt) => {
+            const p = EASE.move(span(tt, t, dur)), ca = center(m.r), cb = center(tr);
+            const c = { x: lerp(ca.x, cb.x, p), y: lerp(ca.y, cb.y, p) };
+            const w = waiting(m, tt, wake);
+            // it keeps its size while it travels, so the viewer can read what is moving, and shrinks as it lands
+            place(m, c.x - m.r.w / 2, c.y - m.r.h / 2, (1 - smooth(0.8, 1, p)) * w.k, lerp(1, clamp((tr.w / m.r.w) * 0.8, 0.06, 0.4), EASE.in(p)), w.filter);
+          };
+          if (target) target.arrivals.push(t + dur);
+          // a target no other row shows yet appears as the piece lands in it
+          if (target && !target.ctl) { const at = t + dur * 0.85; target.ctl = (tt) => { const q = EASE.out(span(tt, at, 0.3)); place(target, target.r.x, target.r.y, q, lerp(0.9, 1, q)); }; }
+          end = Math.max(end, t + dur); landed = t + dur * 0.9;
+        } else if (row.kind === "enter") {
+          const n = P_NEW[row.id];
+          if (!n) throw new Error(`no new piece ${row.id}`);
+          n.ctl = (tt) => { const q = EASE.out(span(tt, t, 0.3)); place(n, n.r.x, n.r.y, q, lerp(0.9, 1, q)); };
+          end = Math.max(end, t + 0.3);
+        } else {
+          const a = P_OLD[row.id], b = P_NEW[row.into ?? row.id];
+          if (!a || !b) throw new Error(`morph ${row.id}: missing a piece on one side`);
+          const A0 = anchorOf(a.r, b.r, row.anchor), B0 = anchorOf(b.r, a.r, row.anchor);
+          const draw = (tt) => {
+            const p = EASE.move(span(tt, t, dur)), x = lerp(A0.x, B0.x, p), y = lerp(A0.y, B0.y, p);
+            const w = waiting(a, tt, wake);
+            place(a, x - (A0.x - a.r.x), y - (A0.y - a.r.y), (1 - smooth(0.25, 0.6, p)) * w.k, 1, w.filter);
+            place(b, x - (B0.x - b.r.x), y - (B0.y - b.r.y), smooth(0.35, 0.75, p));
+          };
+          a.ctl = draw; b.ctl = () => {};
+          end = Math.max(end, t + dur); landed = t + dur;
+        }
+      });
+      advance(end); return v;
+    },
+
+    // a numbered callout; side: below | above | left | right
+    callout(text, target, { side = "auto", dx = 0, dy = 0, gap = 0.45, n } = {}) {
+      if (camAt(T).z < 1.2) mark(`WARNING callout "${text}" on a wide shot (zoom ${camAt(T).z.toFixed(2)}): unreadable on a phone, zoom in first`);
+      const key = n ?? actN; const num = key === undefined || key === null ? ++number : typeof key === "number" ? key : (claimNumbers.get(key) ?? (claimNumbers.set(key, claimNumbers.size + 1), claimNumbers.size));
+      const c = { n: num, text, r: rect(target), side, dx, dy, show: T, hide: Infinity, warn: false }; mark(`callout ${c.n} "${text}"`);
+      notes.push(c); actCallouts?.push(c); advance(T + gap); return v;
+    },
+    // a problem, in red: the copy says what is wrong
+    problem(text, target, { side = "auto", dx = 0, dy = 0, gap = 0.45 } = {}) {
+      const c = { text, r: rect(target), side, dx, dy, show: T, hide: Infinity, warn: true };
+      notes.push(c); actCallouts?.push(c); advance(T + gap); return v;
+    },
+    clear() { notes.forEach((c) => { if (c.hide === Infinity && c.show <= T) c.hide = T; }); advance(T + 0.2); return v; },
+
+    // the cursor clicks a trigger and the state opens from it
+    // the state stays open until its act ends (or for `hold` seconds outside an act); close: false keeps it
+    click(shot, { trigger = "@trigger", region, hold = 1.6, close = true, grow = true } = {}) {
+      const data = SHOTS[shot]; if (!data) throw new Error(`no shot ${shot}`);
+      if (!data.pieces[trigger]) throw new Error(`shot ${shot} has no ${trigger}`);
+      const keys = region ? (Array.isArray(region) ? region : [region]) : Object.keys(data.pieces).filter((k) => k.startsWith("@") && data.pieces[k]);
+      const tr = data.pieces[trigger], reg = keys.map((k) => data.pieces[k]).reduce(union);
+      const tc = center(tr);
+      cursorKeys.push({ t: T, at: { x: tc.x + 70, y: tc.y + 90 }, appear: true }, { t: T + 0.55, at: tc });
+      const tClick = T + 0.65; clicks.push(tClick); mark(`click ${shot}`);
+      cursorKeys.push({ t: tClick + 0.15, at: tc }, { t: tClick + 0.4, at: { x: tc.x + 30, y: tc.y + 34 } });
+      const pad = 28, x = reg.x - pad, y = reg.y - pad, w = reg.w + pad * 2, h = reg.h + pad * 2;
+      const e = el(statesEl, "div", "state");
+      const m = `linear-gradient(to right, transparent, #000 ${pad}px, #000 calc(100% - ${pad}px), transparent), linear-gradient(to bottom, transparent, #000 ${pad}px, #000 calc(100% - ${pad}px), transparent)`;
+      Object.assign(e.style, { left: x + "px", top: y + "px", width: w + "px", height: h + "px", backgroundImage: `url(${shot}.png)`, backgroundSize: `${VW}px ${VH}px`, backgroundPosition: `${-x}px ${-y}px`, transformOrigin: `${tc.x - x}px ${tc.y - y}px`, webkitMaskImage: m, maskImage: m });
+      const open = tClick + 0.05, state = { shut: !close ? Infinity : actStates ? null : open + 0.22 + hold };
+      actStates?.push(state);
+      drawers.push((t) => {
+        const pin = EASE.out(span(t, open, 0.22)), pout = EASE.in(span(t, state.shut ?? Infinity, 0.16));
+        e.style.opacity = pin * (1 - pout); e.style.transform = grow ? `scale(${lerp(0.97, 1, pin)})` : `translateY(${lerp(8, 0, pin)}px)`;
+      });
+      advance(open + 0.22); return v;
+    },
+    finish() {
+      advance(T);
+      const scanEnd = Math.max(0, ...scans.filter((s) => s.kind === "show-new" && s.r.w >= VW).map((s) => s.t + s.dur * 0.5));
+      // default plates for pieces no move touched: old ones go with the x-ray, new ones come with the reveal
+      for (const p of Object.values(P_OLD)) if (!p.ctl) p.ctl = (t) => { const s = scans.find((q) => q.kind === "hide-old"); place(p, p.r.x, p.r.y, s && scanX(s, t) > p.r.x + p.r.w / 2 ? 0 : 1); };
+      for (const p of Object.values(P_NEW)) if (!p.ctl) p.ctl = (t) => { const s = scans.find((q) => q.kind === "show-new" && contains(q.r, p.r)); place(p, p.r.x, p.r.y, s && scanX(s, t) > p.r.x + p.r.w / 2 ? 1 : 0); };
+      drawers.push((t) => { for (const p of [...Object.values(P_OLD), ...Object.values(P_NEW)]) p.ctl(t); });
+      label.dataset.after = String(scanEnd);
+    },
+  };
+
+  // ---- callout placement
+  const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  function layout(side, box, w, h, c, keepInFrame) {
+    const gap = 46;
+    let px, py, line;
+    if (side === "below") { px = box.x + box.w / 2 - w / 2 + c.dx; py = box.y + box.h + gap + c.dy; }
+    else if (side === "above") { px = box.x + box.w / 2 - w / 2 + c.dx; py = box.y - gap - h + c.dy; }
+    else if (side === "right") { px = box.x + box.w + gap + c.dx; py = box.y + box.h / 2 - h / 2 + c.dy; }
+    else { px = box.x - gap - w + c.dx; py = box.y + box.h / 2 - h / 2 + c.dy; }
+    // keep the pill inside the frame; the leader still reaches it
+    if (keepInFrame) { px = clamp(px, FRAME.ruler + 10, FRAME.w - w - 10); py = clamp(py, FRAME.ruler + 10, FRAME.h - h - 10); }
+    if (side === "below" || side === "above") { const lx = clamp(px + w / 2, box.x + 10, box.x + box.w - 10); line = side === "below" ? [lx, box.y + box.h, lx, py] : [lx, py + h, lx, box.y]; }
+    else { const ly = clamp(py + h / 2, box.y + 8, box.y + box.h - 8); line = side === "right" ? [box.x + box.w, ly, px, ly] : [px + w, ly, box.x, ly]; }
+    return { pill: { x: px, y: py, w, h }, line };
+  }
+  // what is on screen right now, in frame space: skeleton bars, pieces, plates' content, other pills
+  function contentBoxes() {
+    const boxes = [];
+    const push = (x, y, w, h) => { const a = P(x, y), b = P(x + w, y + h); boxes.push({ x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y }); };
+    for (const it of items) if (it.kind !== "surface" && +it.el.style.opacity > 0.2) push(+parseFloat(it.el.style.left), +parseFloat(it.el.style.top), +parseFloat(it.el.style.width), +parseFloat(it.el.style.height));
+    for (const p of [...Object.values(P_OLD), ...Object.values(P_NEW)]) if (+p.e.style.opacity > 0.2) push(parseFloat(p.e.style.left), parseFloat(p.e.style.top), p.r.w, p.r.h);
+    // the skeleton bars sit where the page's text is at this moment, whether it shows as grey or as real UI
+    for (const n of notes) if (n.el && +n.el.style.opacity > 0.2 && n.el.style.left) boxes.push({ x: parseFloat(n.el.style.left), y: parseFloat(n.el.style.top), w: n.el.offsetWidth, h: n.el.offsetHeight });
+    return boxes;
+  }
+
+  // ---- per-frame drawing of plates, scans, camera, annotations
+  drawers.unshift((t) => {
+    cam = camAt(t);
+    document.getElementById("world").style.transform = `translate(${FC.x - cam.cx * cam.z}px, ${FC.y - cam.cy * cam.z}px) scale(${cam.z})`;
+    const hide = scans.find((s) => s.kind === "hide-old");
+    oldPlate.style.clipPath = hide ? `inset(0 0 0 ${scanX(hide, t)}px)` : "none";
+    for (const s of scans.filter((q) => q.kind === "show-new")) {
+      const x = scanX(s, t);
+      s.img.style.clipPath = `inset(${s.r.y}px ${VW - x}px ${VH - s.r.y - s.r.h}px ${s.r.x}px)`;
+    }
+    scansEl.innerHTML = "";
+    for (const s of scans) {
+      const p = span(t, s.t, s.dur);
+      if (p <= 0 || p >= 1) continue;
+      const line = el(scansEl, "div", "scan"); Object.assign(line.style, { left: scanX(s, t) + "px", top: s.r.y + "px", height: s.r.h + "px", opacity: 1 });
+    }
+  });
+  drawers.push((t) => {
+    document.getElementById("lines").innerHTML = "";
+    for (const c of notes) {
+      if (!c.el) { c.el = pill(c.warn ? c.text : `<span class="n">${c.n}</span>${c.text}`, c.warn ? "warn" : ""); }
+      const op = EASE.out(span(t, c.show, 0.28)) * (1 - span(t, c.hide, 0.18));
+      c.el.style.opacity = op;
+      if (op <= 0) continue;
+      const pad = 5, a = P(c.r.x, c.r.y), b = P(c.r.x + c.r.w, c.r.y + c.r.h);
+      const box = { x: a.x - pad, y: a.y - pad, w: b.x - a.x + pad * 2, h: b.y - a.y + pad * 2 };
+      const color = c.warn ? "var(--warn)" : "var(--ink)";
+      const rectE = svgEl("rect", { x: box.x, y: box.y, width: box.w, height: box.h, rx: 7, fill: c.warn ? "rgba(229,72,77,0.06)" : "none", stroke: color, "stroke-width": 2, "stroke-dasharray": "6 5" });
+      rectE.style.opacity = op;
+      const w = c.el.offsetWidth, h = c.el.offsetHeight;
+      // "auto" picks, once, the side whose pill covers the least content and stays in frame
+      if (c.side === "auto") c.side = c.chosen ??= ["below", "right", "above", "left"].map((side, i) => {
+        const q = layout(side, box, w, h, c, false);
+        const over = contentBoxes().reduce((s, r) => s + overlap(q.pill, r), 0);
+        const out = q.pill.w * q.pill.h - overlap(q.pill, { x: FRAME.ruler, y: FRAME.ruler, w: FRAME.w - FRAME.ruler, h: FRAME.h - FRAME.ruler });
+        return { side, score: over + out * 50 + i * 40 };
+      }).sort((p, q) => p.score - q.score)[0].side;
+      const { pill: { x: px, y: py }, line } = layout(c.side, box, w, h, c, true);
+      c.el.style.left = px + "px"; c.el.style.top = py + "px"; c.el.style.transform = `translateY(${(1 - op) * 6}px)`;
+      const l = svgEl("line", { x1: line[0], y1: line[1], x2: line[2], y2: line[3], stroke: color, "stroke-width": 2, "stroke-dasharray": "5 5" });
+      l.style.opacity = op;
+    }
+    // cursor
+    let cp = null, on = 0;
+    if (cursorKeys.length) {
+      const first = cursorKeys[0], last = cursorKeys[cursorKeys.length - 1];
+      on = smooth(first.t - 0.2, first.t, t) * (1 - smooth(last.t + 1.2, last.t + 1.5, t));
+      cp = first.at;
+      for (let i = 1; i < cursorKeys.length; i++) {
+        const k0 = cursorKeys[i - 1], k1 = cursorKeys[i];
+        if (t >= k0.t && t <= k1.t) { const p = EASE.move((t - k0.t) / (k1.t - k0.t || 1)); cp = { x: lerp(k0.at.x, k1.at.x, p), y: lerp(k0.at.y, k1.at.y, p) }; }
+        else if (t > k1.t) cp = k1.at;
+      }
+    }
+    if (cp) {
+      const s = P(cp.x, cp.y), press = clicks.some((c) => t >= c - 0.06 && t <= c + 0.08);
+      Object.assign(cursorEl.style, { left: s.x - 4 + "px", top: s.y - 3 + "px", opacity: on, transform: `scale(${press ? 0.86 : 1})` });
+      const last = clicks.filter((c) => t >= c).at(-1), rp = last === undefined ? 1 : span(t, last, 0.45), rr = lerp(8, 34, EASE.out(rp));
+      Object.assign(ring.style, { left: s.x - rr + "px", top: s.y - rr + "px", width: rr * 2 + "px", height: rr * 2 + "px", opacity: (1 - rp) * 0.8 * on });
+    } else { cursorEl.style.opacity = 0; ring.style.opacity = 0; }
+    // before / after label, top left
+    const hide = scans.find((s) => s.kind === "hide-old"), after = Number(label.dataset.after);
+    const isBefore = !hide || t < hide.t + hide.dur;
+    label.textContent = isBefore ? "Before" : "After";
+    label.style.opacity = isBefore ? 1 - span(t, hide ? hide.t : END, 0.25) : (after ? EASE.out(span(t, after, 0.3)) : 0);
+    label.style.left = FRAME.ruler + 28 + "px"; label.style.top = FRAME.ruler + 26 + "px";
+    drawRulers();
+  });
+
+  // ---- rulers
+  const rc = document.getElementById("rulers").getContext("2d");
+  function drawRulers() {
+    rc.setTransform(2, 0, 0, 2, 0, 0); rc.clearRect(0, 0, FRAME.w, FRAME.h);
+    rc.fillStyle = "#fafafb"; rc.fillRect(0, 0, FRAME.w, FRAME.ruler); rc.fillRect(0, 0, FRAME.ruler, FRAME.h);
+    rc.fillStyle = "#e4e4e7"; rc.fillRect(0, FRAME.ruler, FRAME.w, 1); rc.fillRect(FRAME.ruler, 0, 1, FRAME.h);
+    rc.strokeStyle = "#c4c4ca"; rc.fillStyle = "#9a9aa2"; rc.lineWidth = 1; rc.font = "500 9px 'SF Mono', Menlo, monospace";
+    const step = cam.z > 1.2 ? 25 : 50;
+    for (let x0 = Math.floor(-600 / step) * step; x0 <= VW + 600; x0 += step) {
+      const x = P(x0, 0).x; if (x < FRAME.ruler + 2 || x > FRAME.w) continue; const major = x0 % (step * 2) === 0;
+      rc.beginPath(); rc.moveTo(x + 0.5, major ? 10 : 16); rc.lineTo(x + 0.5, FRAME.ruler); rc.stroke(); if (major) rc.fillText(String(x0), x + 3, 10);
+    }
+    for (let y0 = Math.floor(-600 / step) * step; y0 <= VH + 600; y0 += step) {
+      const y = P(0, y0).y; if (y < FRAME.ruler + 2 || y > FRAME.h) continue; const major = y0 % (step * 2) === 0;
+      rc.beginPath(); rc.moveTo(major ? 10 : 16, y + 0.5); rc.lineTo(FRAME.ruler, y + 0.5); rc.stroke();
+      if (major) { rc.save(); rc.translate(9, y - 3); rc.rotate(-Math.PI / 2); rc.fillText(String(y0), 0, 0); rc.restore(); }
+    }
+  }
+  return v;
+}
+
+window.render = (t) => { NOW = t; for (const d of drawers) d(t); };
+Object.defineProperty(window, "STAGE_END", { get: () => END });
+</script>
+<script src="story.js"></script>
+<script>if (!window.STAGE_READY && !window.STAGE_ERROR) window.STAGE_ERROR = "story.js did not call story(...)";</script>
+</body>
+</html>
