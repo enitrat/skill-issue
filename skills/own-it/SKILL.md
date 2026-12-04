@@ -40,19 +40,22 @@ doubt each piece until the product need justifies it.
 ## Rules
 
 - No compensating code survives. A full rewrite is fine if it removes it.
-- Justify every departure from the current approach, and every place you keep it.
 - Don't add defensive programming or guards to cover a weak model; fix the model.
-- Keep public API changes deliberate: list each one and the reason.
-- Use plain words. Name things after the product domain, not the implementation.
+- Use plain words from the product domain, not invented jargon or implementation names.
+- Optimize for a <1 minute read: state the target design, not a file-by-file walkthrough or diff history.
+- Show, don't explain: use a minimal before/after snippet, type signature, or diagram when it beats a paragraph.
 
 ## Report
 
-Lead with a short summary in plain words, then:
+Write for an owner deciding on direction, not reading an audit log:
 
-- **Modules**: each module and the decision it hides.
-- **Compensating code**: each piece, where it is, and the redesign that removes it.
-- **Delete**: what goes away.
-- **Public API changes**, if any, with the reason for each.
+1. **Verdict (2–3 sentences).** What the product actually needs (essential complexity), whether the current shape fits it, and the main source of accidental complexity.
+2. **Proposed redesigns.** Only the structural changes that matter (typically 1–3, ordered by impact). For each:
+   - **The accidental complexity** (what's leaking, duplicated, or compensating—in plain words).
+   - **The redesign** (the target shape, shown minimally if helpful).
+   - **Why** (which changing decision it isolates per Parnas, or which product requirement it simplifies).
+3. **Decisions for you** (only if there is a real judgment call). Context, the question, and the tradeoff/impact.
 
-When the user asked for changes, not a report, apply the redesign and give the same
-sections as the summary of what changed.
+Skip inventories: no module tables, no "what I'd keep", no separate "delete" or "public API" lists (if an API changes, it's already in the redesign).
+
+When the user asked for changes, not a report, apply the redesign and give the same concise summary of what the system looks like now and why.
