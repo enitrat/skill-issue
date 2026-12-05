@@ -1,123 +1,69 @@
 ---
 name: change-description
-description: Write or rewrite a PR body, changeset, or change summary for a reviewer who has not read the code. Use when opening a PR, when asked to write, rewrite, shorten or update a PR description, or when summarising a branch's changes.
+description: Write or rewrite a PR body, changeset, or branch summary for a reviewer who has not read the code. Use when opening a PR, updating or shortening a PR description, or summarising a branch's changes.
 ---
 
 # Change description
 
-The reader is a reviewer or operator with a few minutes who has not read the code.
-The description is a **briefing**: it gives them a model of the system as it now
-stands, shows the decisions they are asked to accept, and lists what they must do to
-merge and deploy safely.
+Applies `writing-principles` to pull requests. The reader is a reviewer or operator switching in from other work, with zero context on your branch, who will spend **under a minute** reading this (under 30 seconds for small PRs).
 
-**Only what matters is written.** Every line carries something the reader must know
-or do. A section, step, risk or caveat with nothing important in it is left out
-entirely, without a placeholder: a body with no deploy steps has no deploy section
-and no sentence saying so. When unsure whether an item clears the bar, cut it.
+A PR description is not a diff walkthrough and not a history of how you built it. It answers up to four questions in order, omitting any that have nothing important to say (never write "None" or placeholders):
 
-## Scope
+1. **Why does this exist, and what does the system do now?**
+2. **What does it look like in practice?**
+3. **What non-obvious decisions am I accepting?**
+4. **What could break, or what must happen to merge and deploy safely?**
 
-- Describe the whole diff against the branch the PR merges into. For a stacked PR
-  that is the parent branch, not `main`.
-- Describe the system as it is after the merge. On every update, rewrite the body
-  from scratch from the current diff, and keep it no longer than before unless the
-  scope grew. A patched body accretes; a rewritten one reads in one go.
-- Rewrite the PR title with the body when the scope moved.
+## 1. Orient a zero-context reader
 
-## Size by change
+Never open with a bold solution statement, a CLI flag, or an internal symbol — the reader does not know what problem they are looking at yet.
 
-| Change | Form |
-| --- | --- |
-| Tiny (one fix, one rename) | 1–3 lines, no headings |
-| Small (one behaviour) | Summary and What's new, a few lines each |
-| Large or operational | The skeleton below, with only the sections that have content |
+Start directly under the title (no `## Summary` heading needed) with 2–4 plain sentences in **context → problem → new state** order:
+- What part of the system or external constraint this touches (explain how an outside system works in a sentence when it matters).
+- The concrete problem, incident, or product requirement it solves.
+- What the system does now, in plain product or system terms.
 
-## Skeleton
+Put `Closes <TICKET>` on line 1 when a ticket exists (keep ticket IDs out of the prose). If something breaks on merge or blocks review, put a `> [!IMPORTANT]` callout directly below the opening.
 
-1. **`Closes <TICKET>`** on the first line when a ticket exists. Ticket ids stay out
-   of the prose.
-2. **`## Summary`**: two short paragraphs. Open on the one idea the change is built
-   on, named in bold and defined in a sentence. Then the problem it solves, grounded
-   in the concrete case or incident. Blockers, and anything that breaks on merge, go
-   in a `> [!IMPORTANT]` callout right after.
-3. **`## What's new`**: bold-led bullets in product terms: what a user, operator or
-   caller can now do or sees differently. New first, changed next, fixed last.
-   Formulas and algorithms go in How it is built, if a reviewer needs them.
+For a **tiny PR** (one fix or rename), stop here — 1–3 plain lines, no headings.
 
-Each section below appears only when it has something important to say:
+## 2. Show the change in the right medium
 
-4. **`## How it is built now`**: when the change has a shape worth seeing. A
-   `mermaid` diagram of the flow or layers, then the few ideas the design rests on
-   as 2–5 numbered lines. A `diff` block when callers or open branches must apply
-   renames.
-5. **`## Decisions`**: at most three choices a reviewer is likely to question, each
-   one line: the choice and the constraint that forced it. Name an alternative only
-   when a reviewer would propose it. Mark a choice that blocks the merge **Open
-   decision** and say what it waits on. Reviewers answer these.
-6. **`## Before you merge and deploy`**: actions the merge itself requires (env,
-   secrets, infra, migrations, on-chain, workflow inputs). Numbered imperative steps
-   grouped by time: before the merge, right after the deploy, later. Each step gives
-   its expected output. A `> [!WARNING]` only at a real point of no return. A
-   rollout that runs later, by hand, belongs in a runbook: link it in one line.
-7. **`## Risks`**: failures this diff can plausibly cause, as a table of risk and the
-   symptom an operator would see.
-8. **`## How it was tested`**: when testing tells the reviewer something the diff
-   doesn't, such as a dry run against production data, or an important path that
-   never ran.
+Use whatever medium lets the reviewer see the change directly, mixing them when a PR spans layers. Add headings only when the body is long enough to need them:
 
-## Writing
+- **UI / product:** screenshots in a table (`Before | After`, `Desktop | Phone`, or one row per state), plus any subtle UI rule or intentional out-of-scope cut.
+- **API:** the new API first, then a minimal usage example with all noise cut out.
+- **Refactor:** what kind of refactor and why the new design is better; a `mermaid` diagram only if the boundary changed; note behaviour changes (or state "Production behaviour is unchanged" in the opening and omit the section).
+- **Feature / backend:** user- or operator-visible effects (never file walkthroughs or internals), plus a `mermaid` diagram or minimal rename `diff` only if the shape is worth seeing.
 
-- **Short.** Most bodies land under 2k characters; a large operational one under 4k.
-  Past that, the body is carrying something that belongs in the diff, a doc or a
-  runbook.
-- **Zoom out.** System, flows and decisions. Internals a reviewer can read in the
-  diff stay in the diff.
-- **Show, then tell.** A `mermaid` diagram, a before/after table or a real dry-run
-  table carries a mechanism better than prose. Use as many as the mechanisms need.
-- **Consequences, not mechanics.** "Merging before the apply makes `/api/fund` fail
-  at boot on mainnet", not "ordering matters".
-- **Durable facts.** CI status, counts that drift, commit history, the process that
-  produced the change, and stack or review scaffolding stay out: GitHub shows them.
-- **In scope.** Steps, risks and warnings concern what this PR does and the team
-  controls. Asks to a third party and work for a later PR stay out unless they block
-  the merge.
-- **Outcome, not history.** Each decision states what was chosen. The designs tried
-  and dropped on the way stay in the conversation.
+## 3. Decisions, side effects, and merge actions (only when present)
 
-## Process
+Include only what would cause a reviewer to approve something they shouldn't or an operator to break something. Collapse a one-item section into a sentence in the nearest section.
 
-1. Commit and push first, so the body describes the pushed head.
-2. Read the diff against the base, and the conversation for the incidents, reasons
-   and open questions behind each decision.
-3. For a large diff, map it with two read-only Sonnet subagents in parallel: one for
-   features and architecture, one for merge and deploy touchpoints (env, infra,
-   workflows, on-chain, dependencies, revert safety). Both cite files.
-4. **First pass: draft.** Get the content right, using `/show-me` for diagrams.
-5. Check every claim against the diff; cut what you cannot point to.
-6. **Prune** what is said. For every section, bullet, step, row and callout, ask: without it,
-   would the reviewer approve something they shouldn't, or an operator break
-   something? If not, delete it. Expect to cut a third of the draft. The items the
-   author deleted by hand in past bodies:
-   - steps that ask a third party for something
-   - risks that are speculative, or that restate a step
-   - a second `[!WARNING]`, or one that repeats a step
-   - internal moves and small fixes (a helper relocated, an `.env.example` line)
-   - sentences that say a section is empty or nothing is needed
-   - stack and review scaffolding, commit SHAs
+- **Product-visible changes:** small section near the end flagging user-facing effects to watch out for (especially in backend or refactor PRs).
+- **Decisions:** only choices a reviewer is likely to question — the choice and the constraint that forced it (name an alternative only if a reviewer would suggest it). Mark merge blockers **Open decision** and say what it waits on.
+- **Before you merge:** numbered imperative steps grouped by timing (`Before merge`, `Right after deploy`, `Later`), each with its expected output. Use `> [!WARNING]` only for a real point of no return. Link manual later rollouts to a runbook in one line.
+- **Risks:** plausible failures this diff can cause, as a `Risk | What on-call sees` table.
+- **How it was tested:** only when it tells the reviewer something the diff does not (e.g., a production dry-run or an important path that did not run).
 
-   A section left with one item becomes a sentence in the nearest section.
-7. **Second pass: tighten** how it is said. Rewrite every sentence, applying
-   `/pstack:technical-writing`:
-   - One idea per sentence, in the words an engineer would say out loud.
-   - Plain terms over jargon. A project term the reader needs is defined once in a
-     clause; any other term becomes a plain description.
-   - Direct statements. Drop throat-clearing, hedges, stacked clauses and
-     ornamental phrasing ("note that", "in order to", "this ensures that").
-   - A sentence that survives losing a word loses it. Recheck the length target.
-8. Run `/pstack:unslop` on the result.
-9. Publish with `gh pr edit --body-file` (or `gh pr create`) without asking. Report
-   the corrections to the previous body, and any doc or comment in the diff that
-   contradicts the code, to the user.
+## Screenshots
 
-See [references/examples.md](references/examples.md) for a tiny, a small and an
-operational body.
+- Attach with `gh ... --attach` (or the platform's upload flow) and present in a table.
+- Keep or refresh screenshots on every rewrite.
+- **Inspect every "After" image before posting** — it must visibly show what changed.
+
+## Restraints
+
+- **No `<details>` blocks.** Hidden text is almost always noise; if it matters, show it, and if it doesn't, cut it.
+- **Consequences, not mechanics.** "Merging before `infra-apply` breaks `/api/fund` at boot on mainnet", not "ordering matters".
+- **Durable facts only.** Omit CI status, commit SHAs, drifting counts, review scaffolding, non-blocking third-party asks, and future work.
+
+## Workflow
+
+1. **Commit and push first.** Every claim must match `HEAD` against the PR's actual base branch (for a stacked PR, the parent branch — not `main`).
+2. Read the diff against base and any context behind key decisions.
+3. **Rewrite from scratch** (never patch an existing body; patched bodies accrete stale claims). Rewrite the title too if scope moved. If another model drafts the prose, verify every claim against `HEAD` yourself before posting.
+4. **Verify and prune:** cut every claim you cannot point to in the diff, and every line a reviewer or operator wouldn't miss.
+5. **Publish directly** (using the PR tool or `gh pr edit --body-file` / `gh pr create`) unless asked for a draft. Report any corrections made to a previous body and any docs or comments in the diff that contradict `HEAD`.
+
+See [references/examples.md](references/examples.md) for tiny, UI, API, refactor, and operational examples.
