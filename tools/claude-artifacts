@@ -122,6 +122,18 @@ class SharingNotAllowed(Failure):
         return f"this account or organization does not allow {self.audience.value} sharing"
 
 
+@dataclass(frozen=True)
+class ContentInDocs(Failure):
+    artifact: ArtifactId
+
+    @property
+    def message(self) -> str:
+        return (
+            f"{self.artifact.link} is a doc: its files are the shared viewer and its text lives in Claude Docs. "
+            f'Read it with the claude-docs connector: read ref={{"object":"project","id":"{self.artifact.short}"}}'
+        )
+
+
 ApiFailure = Union[RequestFailed, MalformedResponse, Conflict]
 
 
@@ -177,6 +189,13 @@ class Audience(str, Enum):
     @property
     def read_mode(self) -> str:
         return "owner" if self is Audience.private else "org"
+
+
+class Storage(Enum):
+    """Where an artifact's content lives: its own files, or the Claude Docs service."""
+
+    files = "files"
+    pages = "pages"
 
 
 class Scope(str, Enum):
@@ -259,15 +278,16 @@ class Card:
 
 @dataclass(frozen=True)
 class Artifact:
+    """What anyone who can open the artifact sees; history and update time are owner-only."""
+
     id: ArtifactId
     title: str
-    live: str
-    history: tuple[str, ...]
+    version: str
+    storage: Storage
     files: tuple[str, ...]
     audience: str
     author: Optional[str]
     created: str
-    updated: str
     views: int
     asset_token: str
 
@@ -385,13 +405,12 @@ class FrameApi:
             return Artifact(
                 id=id,
                 title=raw["title"],
-                live=raw["live"],
-                history=tuple(raw["history"]),
+                version=raw["ver"],
+                storage=Storage.pages if raw.get("contentStore") == "pages" else Storage.files,
                 files=tuple(f["path"] for f in raw["files"]),
                 audience=(raw.get("perm") or {}).get("mode") or "owner",
                 author=(raw.get("author") or {}).get("email"),
                 created=raw["created_at"],
-                updated=raw["updated_at"],
                 views=int(raw.get("view_count") or 0),
                 asset_token=raw["assetToken"],
             )
@@ -419,7 +438,7 @@ class FrameApi:
             "title": page.title,
             "favicon": "*",
             "content": page.html,
-            **({"slug": str(target.id), "baseVersion": target.live} if target else {}),
+            **({"slug": str(target.id), "baseVersion": target.version} if target else {}),
             **{k: v for k, v in asdict(card).items() if v is not None},
         }
         return self._deploy(body, target)
@@ -428,7 +447,7 @@ class FrameApi:
         body = {
             "slug": str(target.id),
             "title": target.title,
-            "baseVersion": target.live,
+            "baseVersion": target.version,
             # Without "patch", files the manifest leaves out are dropped.
             "mode": "patch",
             "manifest": {path: None if f is None else {"content": f.text, "contentType": f.content_type} for path, f in manifest.items()},
@@ -487,7 +506,7 @@ class FrameApi:
 
     def source(self, artifact: Artifact, path: str) -> Ok[bytes] | RequestFailed:
         url = (
-            f"https://{artifact.id}.frame.claudeusercontent.com/_f/{artifact.live}/_src/"
+            f"https://{artifact.id}.frame.claudeusercontent.com/_f/{artifact.version}/_src/"
             f"{urllib.parse.quote(path)}?__frame_t={urllib.parse.quote(artifact.asset_token)}"
         )
         # The content host answers 403 to requests without a User-Agent.
@@ -703,18 +722,18 @@ def read(
     api = api_of(ctx)
     found = expect(api.artifact(artifact))
     if content:
+        if found.storage is Storage.pages:
+            stop(ContentInDocs(found.id).message)
         sys.stdout.buffer.write(expect(api.source(found, path)))
         return
     info = {
         "url": found.id.link,
         "title": found.title,
         "audience": found.audience,
-        "version": found.live,
-        "versions": len(found.history),
+        "version": found.version,
         "files": list(found.files),
         "author": found.author,
         "created": found.created,
-        "updated": found.updated,
         "views": found.views,
     }
     emit(as_json, info, [f"{k}: {', '.join(v) if isinstance(v, list) else v}" for k, v in info.items()])

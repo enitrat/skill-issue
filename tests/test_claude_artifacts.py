@@ -18,6 +18,8 @@ PAGE_ID = "00a1b2c3-d4e5-4f60-8172-839405a6b7c8"
 PAGE_SHORT = "15XP88Jo9VTAWh7nvU1hh9"
 DECK_ID = "5f3c2a1e-9b8d-4c7e-a6f5-0e1d2c3b4a59"
 DECK_SHORT = "Cm5jC7fkvZj922fdKDPBoN"
+DOC_ID = "7c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5"
+DOC_SHORT = "GKv5kZucAQcture4NHxQy2"
 
 
 def artifact(slug, title, live):
@@ -32,6 +34,23 @@ def artifact(slug, title, live):
         "created_at": "2026-11-01T00:00:00Z",
         "updated_at": "2026-11-02T00:00:00Z",
         "view_count": 1,
+        "assetToken": "asset",
+    }
+
+
+def shared_doc():
+    """What a viewer, not the owner, gets for a Docs artifact shared with the org."""
+    return {
+        "title": "Incident notes",
+        "ver": "v-doc-1",
+        "files": [{"path": "SKILL.md"}, {"path": "index.html"}],
+        "perm": {"role": "viewer", "level": "view", "mode": "org"},
+        "author": {"account_uuid": "00000000-0000-4000-8000-000000000001"},
+        "created_at": "2026-11-04T00:00:00Z",
+        "view_count": 3,
+        "share_key": "share-key",
+        "typeTitle": "Docs",
+        "contentStore": "pages",
         "assetToken": "asset",
     }
 
@@ -72,6 +91,8 @@ class FakeFrame:
             return 200, artifact(PAGE_ID, "Page", "v-page-1")
         if method == "GET" and path == f"/{DECK_ID}":
             return 200, artifact(DECK_ID, "Deck", "v-deck-1")
+        if method == "GET" and path == f"/{DOC_ID}":
+            return 200, shared_doc()
         if method == "GET" and path.startswith("/frames"):
             return 200, {
                 "frames": [
@@ -192,6 +213,19 @@ class ClaudeArtifactsTests(unittest.TestCase):
         for ref in [PAGE_ID, PAGE_ID.upper(), PAGE_SHORT, f"https://claude.ai/code/artifact/{PAGE_ID}"]:
             done = self.run_cli("read", ref, "--json")
             self.assertEqual(json.loads(done.stdout)["url"], f"https://claude.ai/artifact/{PAGE_SHORT}", ref)
+
+    def test_a_viewer_reads_a_shared_artifacts_details(self):
+        done = self.run_cli("read", f"https://claude.ai/artifact/{DOC_SHORT}?sk=x#tab-1", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        info = json.loads(done.stdout)
+        self.assertEqual((info["title"], info["version"], info["audience"]), ("Incident notes", "v-doc-1", "org"))
+
+    def test_docs_content_points_to_the_connector_without_fetching_files(self):
+        done = self.run_cli("read", DOC_SHORT, "--content")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(f'"id":"{DOC_SHORT}"', done.stderr)
+        self.assertIn("claude-docs", done.stderr)
+        self.assertEqual(done.stdout, "")
 
     def test_help_needs_no_token(self):
         env = {k: v for k, v in self.env.items() if k != "CLIPROXY_AUTH_DIR"}

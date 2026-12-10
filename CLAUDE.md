@@ -88,6 +88,10 @@ Claude Code binary. Do not call the Artifact tool from a session.
 
 - Short links (`claude.ai/artifact/<id>`) are the artifact uuid in base58,
   padded to 22 characters; the API takes the uuid. Output uses short links.
+- A viewer of a shared artifact gets `ver` but no `live`, `history` or
+  `updated_at`, and `versions` and `/perm` answer 403. The CLI reads only
+  what a viewer gets. `read --content` on a Docs instance
+  (`contentStore: "pages"`) exits with the `claude-docs` `read` call instead.
 - A deploy without a `description` clears it, so `update` resends the current
   one. The raw source host (`<uuid>.frame.claudeusercontent.com/_f/<ver>/_src/`)
   answers 403 to requests without a User-Agent.
