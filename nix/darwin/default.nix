@@ -31,7 +31,10 @@ in
     # "check" refuses to switch while something installed is not declared here,
     # so nothing is ever removed silently. Declare it or uninstall it by hand.
     onActivation.cleanup = "check";
-    taps = [ "penso/tap" ];
+    taps = [
+      "penso/tap"
+      "anomalyco/tap"
+    ];
     brews = [
       "cliproxyapi" # nixpkgs lacks it
       "slsa-verifier" # for umbra cvm
@@ -64,7 +67,7 @@ in
       "chatgpt"
       "aside"
       "monologue"
-      "typeless"
+      "anomalyco/tap/hex" # local dictation; replaced Typeless
       "tldraw" # tldraw offline
 
       # Other
@@ -77,7 +80,7 @@ in
       Amphetamine = 937984704;
       WhatsApp = 310633997;
     };
-    # Manual installs: Grok Bot, Scrawl and Canon Utilities have no cask; the
+    # Manual installs: Grok Bot and Canon Utilities have no cask; the
     # darktable cask is disabled (fails Gatekeeper); Blender is pinned at 4.x
     # by hand, while the cask is 5.x.
   };

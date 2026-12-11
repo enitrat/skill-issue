@@ -117,7 +117,7 @@ Outside Nix on purpose:
   `~/.ssh/config.local`, the Boat API key and the Tailscale OAuth client in the
   Keychain (`boat-resolve --help` and `tailnet --help` show how to store them),
   and 1Password. The Nix store is world-readable.
-- Mac apps installed by hand: Grok Bot, Scrawl, Canon Utilities, darktable, Blender
+- Mac apps installed by hand: Grok Bot, Canon Utilities, darktable, Blender
   (reasons in `nix/darwin/default.nix`).
 
 ### Fresh Mac

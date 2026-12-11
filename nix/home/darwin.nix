@@ -151,4 +151,20 @@ in
   home.activation.itermKeymap = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     run ${pkgs.python3}/bin/python3 ${../darwin/scripts/iterm-keymap.py}
   '';
+  # Hex (Homebrew cask) owns its settings.json; `hex settings apply` merges the
+  # declared keys and leaves the rest. Shortcuts carried over from Typeless.
+  home.activation.hexSettings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -x /opt/homebrew/bin/hex ]; then
+      run /opt/homebrew/bin/hex settings apply ${
+        pkgs.writeText "hex-settings.json" (
+          builtins.toJSON {
+            dictation_hotkey = "fn+control";
+            paste_last_hotkey = "control+command+v";
+            recording_audio_behavior = "mute";
+            history_retention = "forever";
+          }
+        )
+      }
+    fi
+  '';
 }
