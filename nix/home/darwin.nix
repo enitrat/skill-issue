@@ -12,6 +12,8 @@ let
     url = "https://raw.githubusercontent.com/gnachman/iTerm2/v3.6.11/Resources/shell_integration/iterm2_shell_integration.zsh";
     sha256 = "91027c6d5221ee7123609e8e5aa8840ea218f98583e516c3d425d5f8a2b20e7a";
   };
+  # Hex dictation vocabulary: term -> spellings the transcript shows instead.
+  hexVocabulary = builtins.fromJSON (builtins.readFile ../darwin/files/hex-vocabulary.json);
 in
 {
   skillIssue.repo = "/Users/msaug/workspace/skill-issue";
@@ -153,8 +155,26 @@ in
   '';
   # Hex (Homebrew cask) owns its settings.json; `hex settings apply` merges the
   # declared keys and leaves the rest. Shortcuts carried over from Typeless.
+  # The CLI drives the running app only, so a switch with Hex closed skips this.
+  # Vocabulary is not a setting: `hex vocabulary add` merges each term and
+  # leaves terms Hex learned from corrections. Spellings are misheard forms
+  # from dictation history; matching ignores case.
   home.activation.hexSettings = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-    if [ -x /opt/homebrew/bin/hex ]; then
+    if [ -x /opt/homebrew/bin/hex ] && ! /opt/homebrew/bin/hex status >/dev/null 2>&1; then
+      echo "Hex is not running; skipping its settings. Open Hex and switch again."
+    elif [ -x /opt/homebrew/bin/hex ]; then
+      run /opt/homebrew/bin/hex model use parakeet_v3 --language auto \
+        || echo "Hex: Parakeet v3 is not installed; language left as is."
+      ${lib.concatStringsSep "\n      " (
+        lib.mapAttrsToList (
+          term: spellings:
+          "run /opt/homebrew/bin/hex vocabulary add ${lib.escapeShellArg term}"
+          + lib.optionalString (spellings != [ ]) (
+            " --sounds-like ${lib.escapeShellArg (lib.concatStringsSep "," spellings)}"
+          )
+          + " >/dev/null"
+        ) hexVocabulary
+      )}
       run /opt/homebrew/bin/hex settings apply ${
         pkgs.writeText "hex-settings.json" (
           builtins.toJSON {
