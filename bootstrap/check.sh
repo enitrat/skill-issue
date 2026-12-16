@@ -43,6 +43,20 @@ check "claude: repo skills installed" test -r ~/.claude/skills/bx-boxes/SKILL.md
 check "claude: pstack plugin installed" jq -e '.plugins["pstack@cursor-plugins"]' ~/.claude/plugins/installed_plugins.json
 check "claude: thermos plugin installed" jq -e '.plugins["thermos@skill-issue"]' ~/.claude/plugins/installed_plugins.json
 check "claude: pstack rules linked" test -r ~/.claude/rules/pstack-models.md -a -r ~/.claude/rules/pstack-local.md
+if (( $+commands[codex] )); then
+    check "codex: pstack plugin installed" grep -qF '[plugins."pstack@cursor-plugins"]' ~/.codex/config.toml
+    check "codex: pstack skills user-invoked only" eval '(( $(ls ~/.codex/plugins/cache/cursor-plugins/pstack/*/skills/*/agents/openai.yaml | wc -l) > 50 ))'
+    check "codex: global instructions" grep -qxF '# Subagent orchestration' ~/.codex/AGENTS.md
+    for profile in ~/.t3/userdata/providers/codex/*/shadow(N/); do
+        check "t3code: codex profile ${profile:h:t} has instructions" test -r "$profile/AGENTS.md"
+    done
+fi
+if (( $+commands[agy] )); then
+    check "agy: pstack plugin enabled" eval 'agy plugin list | grep -q "pstack (enabled"'
+    for profile in ~/.t3/userdata/providers/antigravity/*(N/); do
+        check "t3code: antigravity profile ${${profile:t}[1,12]} sees pstack" eval 'GEMINI_HOME=$profile agy plugin list | grep -q "pstack (enabled"'
+    done
+fi
 if [[ $OSTYPE == darwin* ]]; then
     check "claude-artifacts: linked" test -x ~/.local/bin/claude-artifacts
     # headersHelper for the claude.ai connectors registered in ~/.claude.json.

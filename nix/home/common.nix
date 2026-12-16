@@ -294,6 +294,8 @@ in
     // {
       ".claude/CLAUDE.md".source =
         config.lib.file.mkOutOfStoreSymlink "${repo}/nix/home/files/claude-global.md";
+      ".codex/AGENTS.md".source =
+        config.lib.file.mkOutOfStoreSymlink "${repo}/nix/home/files/codex-global.md";
     };
 
     # Claude Code rewrites its own settings file, so it cannot be a read-only store
@@ -376,6 +378,75 @@ in
         done
       fi
     '';
+
+    # agy loads pstack as a plugin straight from the marketplace checkout above, so
+    # `claude plugin marketplace update` updates it for both. T3 Code runs agy with a
+    # private GEMINI_HOME per provider instance and links only config/skills into it,
+    # so each profile also needs config/plugins. A profile T3 Code creates later gets
+    # it on the next switch. A real directory in either place is left alone.
+    home.activation.antigravityPlugins = lib.hm.dag.entryAfter [ "claudePlugins" ] ''
+      pstack="$HOME/.claude/plugins/marketplaces/cursor-plugins/pstack"
+      plugins="$HOME/.gemini/config/plugins"
+      link() {
+        if [ -e "$2" ] && [ ! -L "$2" ]; then
+          echo "antigravity: $2 is not a symlink; leaving it" >&2
+        else
+          run mkdir -p "$(dirname "$2")"
+          run ln -sfn "$1" "$2"
+        fi
+      }
+      if [ -d "$pstack" ] && [ -d "$HOME/.gemini" ]; then
+        link "$pstack" "$plugins/pstack"
+        for profile in "$HOME"/.t3/userdata/providers/antigravity/*/; do
+          [ -d "$profile" ] && link "$plugins" "''${profile}config/plugins"
+        done
+      fi
+    '';
+
+    home.activation.codexProfileInstructions = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+      for profile in "$HOME"/.t3/userdata/providers/codex/*/shadow; do
+        [ -d "$profile" ] || continue
+        if [ ! -e "$profile/AGENTS.md" ] && [ ! -L "$profile/AGENTS.md" ]; then
+          run ln -s "$HOME/.codex/AGENTS.md" "$profile/AGENTS.md"
+        fi
+      done
+    '';
+
+    # Codex installs pstack's Claude Code tree from the same marketplace. Its skill
+    # parser ignores disable-model-invocation, so every flagged skill sits in each
+    # prompt and can fire unasked; an agents/openai.yaml policy per skill stops that,
+    # except for the two our skills call (see pstackModelInvocable). Codex comes from
+    # the ChatGPT app, not Nix. A plugin update drops the policies until the next switch.
+    home.activation.codexPlugins =
+      let
+        policy = pkgs.writeText "openai.yaml" ''
+          policy:
+            allow_implicit_invocation: false
+        '';
+        grep = lib.getExe pkgs.gnugrep;
+        sed = lib.getExe pkgs.gnused;
+      in
+      lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+        codex="$HOME/.local/bin/codex"
+        if [ -x "$codex" ]; then
+          if ! ${grep} -qF '[plugins."pstack@cursor-plugins"]' "$HOME/.codex/config.toml" 2>/dev/null; then
+            run "$codex" plugin marketplace add cursor/plugins || true
+            run "$codex" plugin add pstack@cursor-plugins \
+              || echo "codex pstack plugin install failed; re-run the switch when online" >&2
+          fi
+          for file in "$HOME"/.codex/plugins/cache/cursor-plugins/pstack/*/skills/*/SKILL.md; do
+            [ -f "$file" ] || continue
+            skill=$(dirname "$file")
+            case "$(basename "$skill")" in unslop | technical-writing) continue ;; esac
+            if [ ! -e "$skill/agents/openai.yaml" ] \
+              && ${sed} -n '2,/^---$/p' "$file" | ${grep} -q '^disable-model-invocation: true'; then
+              run mkdir -p "$skill/agents"
+              run cp ${policy} "$skill/agents/openai.yaml"
+              run chmod 644 "$skill/agents/openai.yaml"
+            fi
+          done
+        fi
+      '';
 
     # agent-browser drives its own Chrome for Testing, downloaded once per version.
     home.activation.agentBrowserChrome = lib.hm.dag.entryAfter [ "writeBoundary" ] ''

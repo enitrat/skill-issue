@@ -11,8 +11,6 @@ skill-list:
 
 codex-setup:
 	./scripts/install-skills --global --agent codex --skill '*' --yes
-	codex plugin marketplace add michael-denyer/pstack-claude
-	codex plugin add pstack@pstack-claude
 
 emil-sync:
 	./plugins/emil/sync

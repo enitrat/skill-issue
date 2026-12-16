@@ -37,11 +37,14 @@ globally and uninstalls skills this repo installed before that are no longer in 
 `make skill-update` fetches the sources in [`skills-external.json`](skills-external.json)
 so their changes can be reviewed before installation.
 
-For a Codex profile, run `make codex-setup` to install these skills globally and
-add the [pstack Codex port](https://github.com/michael-denyer/pstack-claude).
-The plugin is installed into the active `CODEX_HOME` profile; start a new Codex
-session to load it. Run the command again to refresh the skills; use
-`codex plugin marketplace upgrade pstack-claude` to refresh the marketplace.
+Home Manager links [global Codex instructions](nix/home/files/codex-global.md)
+to `~/.codex/AGENTS.md` and adds missing links in existing T3 Codex shadow
+profiles. Edit the source and start a new thread to pick up changes.
+
+For a Codex profile, run `make codex-setup` to install these skills globally.
+The switch installs pstack into Codex from the same `cursor-plugins` marketplace
+Claude Code uses, and links it into Antigravity (`agy`) and its T3 Code profiles.
+Start a new session to load it.
 
 The bundled launchers from the Telegram, one-conv, and Slack skills
 are also linked through `tools/`, so a switch exposes `tg`, `one-conv`,
