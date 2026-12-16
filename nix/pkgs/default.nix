@@ -4,6 +4,42 @@
 final: _:
 let
   releaseBinary = final.callPackage ./release-binary.nix { };
+
+  # ClementWalter's single-file uv scripts (PEP 723 deps, resolved by uv on first run).
+  # The whole repo is kept, since each script imports its sibling modules.
+  # To update: change `rev`, then `nix flake prefetch github:ClementWalter/<repo>/<rev>`.
+  uvScriptCli =
+    {
+      pname,
+      bin,
+      script,
+      rev,
+      hash,
+      description,
+    }:
+    final.stdenvNoCC.mkDerivation {
+      inherit pname;
+      version = "0-unstable-${builtins.substring 0 7 rev}";
+      src = final.fetchFromGitHub {
+        owner = "ClementWalter";
+        repo = pname;
+        inherit rev hash;
+      };
+      nativeBuildInputs = [ final.makeWrapper ];
+      installPhase = ''
+        runHook preInstall
+        mkdir -p $out/share
+        cp -r . $out/share/${pname}
+        makeWrapper ${final.lib.getExe final.uv} $out/bin/${bin} \
+          --add-flags "run --quiet --script $out/share/${pname}/${script}"
+        runHook postInstall
+      '';
+      meta = {
+        inherit description;
+        homepage = "https://github.com/ClementWalter/${pname}";
+        mainProgram = bin;
+      };
+    };
 in
 {
   # nixpkgs builds atuin from source, and its macOS build is often not cached.
@@ -174,6 +210,28 @@ in
       };
       meta.description = "Bitwarden password manager CLI";
     };
+
+  # Notion through the user's own web session (token_v2 cookie, imported by `notion connect`):
+  # reads whatever the account sees, with no workspace integration or admin approval.
+  # Notion's official `ntn` login is disabled in the work workspace.
+  notion-cli = uvScriptCli {
+    pname = "notion-cli";
+    bin = "notion";
+    script = "notion_cli.py";
+    rev = "6940964818bb3717257efad29612a1059e384855";
+    hash = "sha256-ry8DZP9DjuwZiVC75nTWI1Oa/3JQCTPOp2UpNAMwAIE=";
+    description = "Notion from the command line, on the web client's session";
+  };
+
+  # Drive, Docs, Sheets and Chat with a desktop OAuth client of your own (`gdrive google-setup`).
+  gdrive-cli = uvScriptCli {
+    pname = "gdrive-cli";
+    bin = "gdrive";
+    script = "gdrive_cli.py";
+    rev = "3a357917f251e228b2a537018fe938959d2e70da";
+    hash = "sha256-b4g6IRwjDfnC5Pb+0WRi/FNJPGsykoOxPDdHVZYDXL0=";
+    description = "Google Drive, Docs, Sheets and Chat from the command line";
+  };
 
   # Pinned: the testkit requires exactly this version, and nixpkgs moves ahead.
   foundry =

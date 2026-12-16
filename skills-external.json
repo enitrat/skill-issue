@@ -13,6 +13,14 @@
       "source": "https://github.com/ClementWalter/slack-user-cli"
     },
     {
+      "name": "gdrive-cli",
+      "source": "https://github.com/ClementWalter/gdrive-cli"
+    },
+    {
+      "name": "notion-cli",
+      "source": "https://github.com/ClementWalter/notion-cli"
+    },
+    {
       "name": "coding-standards",
       "source": "https://github.com/dmmulroy/skills/tree/main/coding-standards"
     },

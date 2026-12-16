@@ -1,0 +1,42 @@
+{
+  "display_name": "Google Drive",
+  "description": "Search Google Drive, read Docs, PDFs, Sheets and Google Meet chats, and fill spreadsheets from Claude, with your own Google account.",
+  "long_description": "Searches your Google Drive (including shared drives), reads Google Docs, PDFs and spreadsheets, can write to Google Sheets when you ask it to, and reads your Google Chat spaces, including the chat of each Google Meet call. Several Google accounts can be connected side by side.\n\nIt signs in through your own Google Cloud project, so your files are only shared between Google and this Mac. Claude sets it up with you, once, in about ten minutes:\n1. Open Claude in Chrome (the Claude extension for Google Chrome), in the Chrome profile where you are signed in to your Google account.\n2. Ask Claude: \"set up Google Drive\". Claude reads the current steps from this extension and goes through Google Cloud Console with you, click by click: a project, the Drive, Sheets and Chat APIs, the sign-in screen, and a \"Desktop app\" client whose file lands in your Downloads folder. If you already set up the Email extension, Claude reuses that same project.\n3. Claude then opens Google's sign-in page: pick your account, click Advanced → Go to ... (unsafe) when Google says it has not verified the app (it is your own app), tick every box and click Continue. If macOS asks whether Claude may read your Downloads folder, click Allow.\n\nThe settings below are optional: the client is found in Downloads on its own. To disconnect, ask Claude to disconnect Google Drive, or remove the app at https://myaccount.google.com/connections .",
+  "platforms": [
+    "darwin",
+    "linux"
+  ],
+  "env": {
+    "GOOGLE_CLIENT_ID": "${user_config.client_id}",
+    "GOOGLE_CLIENT_SECRET": "${user_config.client_secret}",
+    "GOOGLE_CLIENT_FILE": "${user_config.client_file}"
+  },
+  "user_config": {
+    "client_file": {
+      "type": "file",
+      "title": "OAuth client file",
+      "description": "The client_secret_….json from Google Auth Platform → Clients → Download JSON. Leave empty to use the newest one in Downloads.",
+      "required": false
+    },
+    "client_id": {
+      "type": "string",
+      "title": "OAuth client ID",
+      "description": "Instead of the file: the Desktop app client's Client ID (ends with .apps.googleusercontent.com).",
+      "required": false
+    },
+    "client_secret": {
+      "type": "string",
+      "title": "OAuth client secret",
+      "description": "Instead of the file: the same client's Client secret.",
+      "sensitive": true,
+      "required": false
+    }
+  },
+  "site": {
+    "group": "productivity",
+    "rank": 20,
+    "needs": [
+      "A free Google Cloud project of your own (the same one as Email works). Ask Claude in Chrome to guide you, click by click"
+    ]
+  }
+}

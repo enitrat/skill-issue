@@ -51,6 +51,10 @@ in
       ffmpeg-headless # full ffmpeg pulls in SDL, GTK and gstreamer
       foundry
       linear-cli
+      notion-cli
+      gdrive-cli
+      cloudflared
+      just
 
       # Git hooks. prek-generated hooks in every repo exec `prek` from PATH, so it
       # cannot live in one repo's devShell.
