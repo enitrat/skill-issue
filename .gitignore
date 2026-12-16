@@ -8,3 +8,6 @@ skills-lock.json
 # nix build output and the devShell cache direnv keeps.
 result
 .direnv/
+
+# Python bytecode from running tools and tests.
+__pycache__/
