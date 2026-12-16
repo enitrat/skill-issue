@@ -33,6 +33,13 @@ def isolated_session_vault(tmp_path, monkeypatch):
     monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / "live-relay"))
     # Caches derived from history must not land in the user's state directory either.
     monkeypatch.setenv("ONE_CONV_SEARCH_INDEX", str(tmp_path / "search-index.sqlite"))
+    # agy history and config: readers and `live install` must never see the user's own.
+    monkeypatch.setenv("ONE_CONV_AGY_HOME", str(tmp_path / "agy-home"))
+    monkeypatch.setenv("ONE_CONV_AGY_CONFIG", str(tmp_path / "agy-config"))
+    # Spawning claude writes onboarding and folder trust to its config, never the user's own.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    # Tests never ask GitHub for updates; test_update_check turns the check back on.
+    monkeypatch.setenv("ONE_CONV_NO_UPDATE_CHECK", "1")
 
 
 @pytest.fixture(autouse=True)
@@ -42,3 +49,14 @@ def no_configured_archive(monkeypatch):
     monkeypatch.delenv("ONE_CONV_ARCHIVE_TOKEN", raising=False)
     monkeypatch.delenv("ONE_CONV_ARCHIVE_ORIGIN", raising=False)
     monkeypatch.setenv("ONE_CONV_ARCHIVE_SYNC_MINUTES", "0")
+
+
+@pytest.fixture(scope="session")
+def relay_worker():
+    """The Cloudflare Worker relay under `wrangler dev --local`, started once per test process."""
+    from relay_worker import ENABLED, WorkerProcess
+    if not ENABLED:
+        pytest.skip("set ONE_CONV_TEST_RELAY_WORKER=1 to run the relay tests against the Worker")
+    worker = WorkerProcess()
+    yield worker
+    worker.stop()

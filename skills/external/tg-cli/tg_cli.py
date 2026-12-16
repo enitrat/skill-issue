@@ -54,7 +54,7 @@ from pathlib import Path
 import click
 from types import SimpleNamespace
 from telethon.sync import TelegramClient
-from telethon import utils
+from telethon import errors, utils
 from telethon.tl import functions, types
 
 logging.basicConfig(
@@ -62,6 +62,8 @@ logging.basicConfig(
 )
 # Telethon logs connection churn at INFO; keep the CLI's stderr clean.
 logging.getLogger("telethon").setLevel(logging.ERROR)
+# Flood-wait sleeps stay visible: without this line a rate-limited call looks hung.
+logging.getLogger("telethon.client.users").setLevel(logging.INFO)
 log = logging.getLogger("tg")
 
 # Config dir is overridable so tests (and throwaway logins) never touch the real
@@ -73,6 +75,9 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 SESSION_BASE = CONFIG_DIR / os.environ.get("TG_SESSION", "session")
 # Transcripts are private message content, so the cache dir is 0700 like the config dir.
 TRANSCRIPT_CACHE = Path(os.environ.get("TG_CACHE_DIR", Path.home() / ".cache" / "tg-cli")) / "transcripts"
+# Longest Telegram flood wait (seconds) a command sleeps through; a longer one fails
+# fast. Back-to-back reads trip ~20s GetDialogs waits, so the bound sits above that.
+FLOOD_SLEEP_MAX = int(os.environ.get("TG_FLOOD_SLEEP_MAX", "30"))
 
 
 def _auth_broker(action, payload=None):
@@ -147,12 +152,17 @@ def _client():
     # Telethon opens (and may create) the session SQLite file eagerly, so the
     # config dir must exist even before a successful login.
     _secure_dir()
-    client = TelegramClient(str(SESSION_BASE), api_id, api_hash)
+    client = TelegramClient(str(SESSION_BASE), api_id, api_hash, flood_sleep_threshold=FLOOD_SLEEP_MAX)
     client.connect()
     try:
         if not client.is_user_authorized():
             raise click.ClickException("Not logged in. Run `tg link` (QR code, no terminal needed) or `tg login`.")
         yield client
+    except errors.FloodWaitError as exc:
+        raise click.ClickException(
+            f"Telegram rate-limited this account for {exc.seconds}s. Wait that long before the next "
+            "`tg` call, space out per-chat calls, or batch with `tg folder`."
+        ) from exc
     finally:
         client.disconnect()
 

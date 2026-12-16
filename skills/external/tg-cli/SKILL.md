@@ -211,6 +211,26 @@ sessions must not be copied between machines. Transcripts can misrecognize
 names and technical terms. See the transcription options and cache behavior
 under Notes.
 
+Every `read` first lists all your dialogs to resolve `<query>`. Telegram
+rate-limits that listing, so back-to-back reads wait 20 to 30s each on a flood
+wait (stderr shows `INFO: Sleeping for Ns ... on GetDialogsRequest flood wait`).
+That is a pause, not a hang: let it finish. A wait longer than
+`TG_FLOOD_SLEEP_MAX` (default 30s) fails fast with
+`Telegram rate-limited this account for Ns`; wait that long, then retry.
+
+Wrap each call in its own timeout (~60s; see the `folder` note for the macOS
+pattern) and retry once before treating it as a failure. For several chats,
+never chain reads in one shell call that a 120s tool timeout would kill: run one
+call per chat, each under its own timeout, or background the loop and read the
+files when it exits. When the chats share a folder, one `tg folder` call reads
+them all.
+
+```bash
+for c in "Dev Team" alice; do
+  tg read "$c" --since 2026-07-05 --json > "read-$c.json" 2> "read-$c.err"
+done &   # background: each read can take ~30s on a flood wait
+```
+
 ### `tg search <text> [--chat QUERY] [--match N] [--limit N] [--json]`
 
 Search messages containing `<text>`. With `--chat` it searches that one
@@ -274,6 +294,9 @@ tg send alice "agreed" --reply-to 12345 --yes
 
 - `tg folder` can hang on an otherwise healthy session: wrap it in a timeout and
   retry once (macOS has no GNU `timeout`; background the call and kill it).
+- `tg read` waits 20 to 30s per call when chained (dialog-list flood wait,
+  logged on stderr): one call per chat under its own ~60s timeout, or background
+  the loop; prefer `tg folder` for a set of chats in one folder.
 - `tg download` can hang indefinitely on a link-only chat: wrap each call in a
   ~30s timeout and treat a hang or empty result as "no docs".
 - `--limit` caps messages fetched per chat before `--since` filters: if the
@@ -311,6 +334,10 @@ confirm the exact recipient and text with the user before running `send --yes`.
   `~/.cache/tg-cli/transcripts` (`TG_CACHE_DIR` overrides the cache root), keyed
   by chat, message, and requested backend, with directory/file modes 0700/0600.
   Delete entries to retranscribe. Example: `tg read alice --transcribe --json`.
+
+- **Flood waits.** Telegram flood waits up to `TG_FLOOD_SLEEP_MAX` seconds
+  (default 30) are slept through and logged on stderr; a longer one exits with
+  an error naming the wait.
 
 - **Reading is non-destructive** — only `send --yes` and `folder-add --yes` write anything.
 

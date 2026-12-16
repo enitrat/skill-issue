@@ -8,6 +8,7 @@ import json
 import os
 import re
 import socket
+import time
 import uuid
 from pathlib import Path
 
@@ -68,12 +69,20 @@ def session_title(session_id: str, cwd: str) -> str:
     return custom or generated
 
 
+def headless(data: dict) -> bool:
+    """A `claude -p` run or an Agent SDK program: it ends with its task, so nobody can converse with it."""
+    return str(data.get("entrypoint") or "").startswith("sdk")
+
+
 def list_sessions() -> list[LiveSession]:
-    """One entry per session id: two processes resuming the same session are one address, the latest active."""
+    """One entry per session id: two processes resuming the same session are one address, the latest active.
+
+    Headless runs are left out: they are tasks, not sessions anyone has open.
+    """
     records: dict[str, dict] = {}
     for path in sorted((claude_home() / "sessions").glob("*.json")):
         data = _record(path)
-        if not data or not pid_alive(data.get("pid")):
+        if not data or not pid_alive(data.get("pid")) or headless(data):
             continue
         kept = records.get(data["sessionId"])
         if kept is None or (data.get("updatedAt") or 0) > (kept.get("updatedAt") or 0):
@@ -95,6 +104,67 @@ def session_for_pid(pid: int) -> LiveSession | None:
         return None
     return LiveSession("claude", data["sessionId"], data.get("cwd", ""), data.get("name", ""),
                        data.get("status", ""), pid, "socket", data.get("messagingSocketPath") or "")
+
+
+# A Bash call's transcript line is written just before its shell starts: older files hold none in flight.
+RECENT_SECONDS = 600
+TAIL_BYTES = 1 << 20
+
+
+def _squash(text: str) -> str:
+    """`text` without quoting, escapes and whitespace, so a command matches the shell line that evals it."""
+    return re.sub(r"[\s'\"\\]", "", text.replace("\\012", ""))
+
+
+def pending_commands(lines: list[bytes]) -> list[str]:
+    """Commands of the Bash tool calls in `lines` that have no result yet."""
+    calls: dict[str, str] = {}
+    for line in lines:
+        try:
+            content = json.loads(line).get("message", {}).get("content")
+        except (ValueError, AttributeError):
+            continue
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") == "Bash":
+                command = (block.get("input") or {}).get("command")
+                if isinstance(command, str):
+                    calls[block.get("id")] = command
+            elif block.get("type") == "tool_result":
+                calls.pop(block.get("tool_use_id"), None)
+    return list(calls.values())
+
+
+def _tail(path: Path) -> list[bytes]:
+    with path.open("rb") as handle:
+        handle.seek(max(0, handle.seek(0, os.SEEK_END) - TAIL_BYTES))
+        return handle.read().splitlines()
+
+
+def subagent_running(session: LiveSession, shell_line: str, now: float | None = None) -> str | None:
+    """The subagent id whose in-flight Bash call is `shell_line`; None when it is the main conversation's.
+
+    Subagents share their parent's process and environment; only the transcript holding
+    the pending call tells them apart. The longest matching command wins, the main
+    conversation on a tie, and no match counts as the main conversation.
+    """
+    main = transcript(session.id, session.cwd)
+    shell = _squash(shell_line)
+    cutoff = (time.time() if now is None else now) - RECENT_SECONDS
+    best, owner = 0, None
+    for path in [main, *sorted((main.parent / session.id / "subagents").glob("agent-*.jsonl"))]:
+        try:
+            if path.stat().st_mtime < cutoff:
+                continue
+            commands = pending_commands(_tail(path))
+        except OSError:
+            continue
+        for command in commands:
+            squashed = _squash(command)
+            if len(squashed) > best and squashed in shell:
+                best, owner = len(squashed), None if path == main else path.stem.removeprefix("agent-")
+    return owner
 
 
 def deliver(session: LiveSession, text: str) -> str:

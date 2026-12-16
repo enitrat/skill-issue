@@ -52,7 +52,41 @@ search keeps its separate GET compatibility route, not live-verified this pass.
 
 Claude's observed listing is `chat_conversations_v2` with `data` and `has_more`,
 not the earlier array response. The adapter normalizes its synthetic root UUID
-before the core traverses the active branch. Codex's observed `/tasks/{id}/turns`
+before the core traverses the active branch. Message content blocks are `text`,
+`thinking`, `tool_use`, `tool_result`, `image` and `document`; any other type
+fails the read and names the type.
+
+`cloud claude send` uses two of one-conv's three provider writes (upload and completion). It POSTs to
+`/api/organizations/{org}/chat_conversations/{id}/completion` with `prompt`,
+`parent_message_uuid` (the chat's `current_leaf_message_uuid`, or the synthetic
+root for an empty chat), `timezone`, empty `attachments` and `files`, and
+`rendering_mode: messages`; no Origin header is required. The response is
+server-sent events: `message_start` carries the reply `uuid` and its
+`parent_uuid` (the posted turn), `content_block_delta` carries `text_delta`
+pieces, then `message_delta`, `message_limit` and `message_stop`. Verified live
+on 2026-11-10 against a chat-capable organization; an organization whose
+capabilities lack `chat` (API-only individual orgs) answers 403. The transport
+allowlists only this route and never retries it, since a retry could post twice.
+`cloud cowork send` POSTs `{"events": [{"payload": {"type": "user", "uuid",
+"session_id", "parent_tool_use_id": null, "message": {"role": "user",
+"content"}}}]}` to `/v1/code/sessions/{id}/events` with the ccr headers, the
+route the web app's `sendUrl` uses. The answer's `results[0].sequence_num` marks
+the posted event; the turn's reply is the `assistant` events after it, up to the
+`result` event (its `subtype`, e.g. `success`, is the stop reason). The events
+listing ignores `from_sequence_num`, so the poll pages the whole log and filters
+by sequence. Device attestation applies to tool-permission answers, not to user
+messages. Verified live on 2026-11-10 on a session created in a chat-capable
+organization (`POST /v1/code/sessions` with `environment_id`, `config`, a first
+user event and the `cowork-remote` tag). This route is allowlisted and never
+retried, like the chat completion.
+
+Images: a chat turn's images are uploaded first, one multipart `file` field per
+POST to `/api/{org}/upload`, whose answer carries `file_uuid`; the completion's
+`files` lists those IDs. A Cowork user event carries them inline: `content` becomes
+`[{"type": "image", "source": {"type": "base64", "media_type", "data"}}, ...,
+{"type": "text", "text"}]`, as the web app's composer builds it. Both verified
+live on 2026-11-10 with a PNG each receiver named correctly. The upload route is
+allowlisted and never retried. Codex's observed `/tasks/{id}/turns`
 contains `turn_mapping` and `current_turn_id`; details alone omit historical turns.
 
 ## Session integration

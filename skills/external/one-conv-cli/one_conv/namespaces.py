@@ -5,10 +5,10 @@ from copy import copy
 import click
 
 
-LOCAL_SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "corpus")
+LOCAL_SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "agy", "corpus")
 CLOUD_PRODUCTS = {"chatgpt": "chatgpt", "claude": "claude-chat",
                   "codex": "codex-cloud", "cowork": "cowork-cloud"}
-READ_COMMANDS = ("chats", "read", "thread", "search", "find", "unread")
+READ_COMMANDS = ("chats", "read", "thread", "search", "pack", "find", "unread")
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
 
@@ -27,7 +27,7 @@ class NamespaceRoot(click.Group):
     """Keep legacy names callable without mixing them into the primary help."""
 
     def list_commands(self, context):
-        return [name for name in ("cloud", "local", "live", "hr", "tune", "mcp") if name in self.commands]
+        return [name for name in ("cloud", "local", "live", "board", "mcp", "update") if name in self.commands]
 
 
 def selected_sources(source, defaults):
@@ -45,10 +45,11 @@ READER_EXAMPLES = {
     "read": ("PROJECT --json", "PROJECT --expand --limit 2"),
     "thread": ("PROJECT --no-mark-read --json", "PROJECT --around 2026-10-27T10:00:00Z --context 3"),
     "search": ("'rate limit' --json", "'bridge reconnect' --ranked --limit 10", "'agent dies when the websocket drops' --semantic"),
+    "pack": ("'why did the bridge drop messages'", "'how do we deploy the relay' --max-tokens 2000 --json", "'relay archive conflict' --lexical"),
     "find": ("QUERY --json",),
     "unread": ("--json", "--limit 10"),
     "fork": ("PROJECT", "PROJECT --nth 2 --yes"),
-    "port": ("PROJECT --into codex", "PROJECT --into claude --limit 20 --print --yes"),
+    "port": ("PROJECT --into codex", "claude:SESSION --into codex --budget 32000", "PROJECT --into claude --limit 20 --print --yes"),
     "send": ("PROJECT 'summarize the open TODOs'", "PROJECT 'run the tests' --fork --yes"),
     "skill-usage": ("--since-days 30 --json",),
     "feed": ("--follow ADDRESS", "--peek --json"),
@@ -73,6 +74,7 @@ def _reader(command, sources, path):
                     "read": "List a saved project's conversations; --expand includes messages.",
                     "thread": "Read one saved conversation.",
                     "search": "Search saved messages without contacting providers.",
+                    "pack": "Build a cited, token-budgeted pack of past excerpts answering a question.",
                     "find": "Find saved conversations by title.",
                     "unread": "List saved conversations with unread activity."}
     result.help = descriptions.get(command.name, command.help)
@@ -229,6 +231,10 @@ def install(root, browser_accounts, claude_accounts, login_profiles):
         group.add_command(_pull(sync, name, product))
         group.add_command(_accounts(name))
         group.add_command(_connect(name))
+        if name in ("claude", "cowork"):
+            # The cloud products whose send route is verified.
+            from .cloud_send import send_command
+            group.add_command(send_command(name, product))
         cloud.add_command(group)
     root.add_command(cloud)
 

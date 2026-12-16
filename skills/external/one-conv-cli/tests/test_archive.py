@@ -48,6 +48,7 @@ import uvicorn
 
 from archive.server import create_app
 from archive.store import SQLiteStore
+from relay_worker import BACKENDS
 from one_conv.archive import (
     CHUNK_BYTES,
     ArchiveClient,
@@ -73,8 +74,18 @@ def serve(app):
     return f"http://127.0.0.1:{sock.getsockname()[1]}", stop
 
 
-@pytest.fixture
-def archive(tmp_path):
+@pytest.fixture(params=BACKENDS)
+def archive(request, tmp_path):
+    """(store, client, url) of an archive whose shared token is "test-secret".
+
+    The Worker's admin token plays the shared token's part (any origin); it has no local store.
+    """
+    if request.param == "worker":
+        worker = request.getfixturevalue("relay_worker")
+        worker.reset()
+        url = worker.url + "/archive"
+        yield None, ArchiveClient(url, "test-secret"), url
+        return
     store = SQLiteStore(f"sqlite:///{tmp_path / 'archive.db'}")
     url, stop = serve(create_app(store, "test-secret"))
     yield store, ArchiveClient(url, "test-secret"), url
@@ -82,12 +93,19 @@ def archive(tmp_path):
     store.engine.dispose()
 
 
+def local_store(store):
+    """The Python archive's store; a test that writes it directly does not apply to the Worker."""
+    if store is None:
+        pytest.skip("writes the Python archive's database directly; relay-worker/test covers the Worker side")
+    return store
+
+
 @pytest.fixture
 def large_listing(archive):
     """Repeated metadata makes HTTP compression observable over a real socket."""
     store, client, url = archive
     metadata = {"mtime": 1, "title": "A conversation in a shared project " * 100}
-    store.put("key", "revision", metadata, "", {}, None)
+    local_store(store).put("key", "revision", metadata, "", {}, None)
     return client, url, {"items": [{**metadata, "key": "key", "revision": "revision"}], "next": None}
 
 
@@ -156,7 +174,7 @@ RANGE_KEYS = ["0a", "4", "40", "7f", "8", "8a", "c", "ff", "key"]
 def ranged_archive(archive):
     store, client, _ = archive
     for key in reversed(RANGE_KEYS):
-        store.put(key, "revision", {"mtime": 1}, key, {}, None)
+        local_store(store).put(key, "revision", {"mtime": 1}, key, {}, None)
     return client
 
 
@@ -178,7 +196,7 @@ def fixture_env(tmp_path):
     env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
         "CODEX_HOME": str(tmp_path / "codex"), "CURSOR_USER_DIR": str(tmp_path / "cursor"),
         "CURSOR_CLI_HOME": str(tmp_path / "cursor-cli"), "OMP_HOME": str(tmp_path / "omp"),
-        "ONE_CONV_CLOUD_CACHE": str(tmp_path / "cloud"),
+        "ONE_CONV_AGY_HOME": str(tmp_path / "agy"), "ONE_CONV_CLOUD_CACHE": str(tmp_path / "cloud"),
         # Without this, sync reads the developer's own saved ChatGPT conversations.
         "ONE_CONV_CHATGPT_CACHE": str(tmp_path / "chatgpt"), "AGENT_CONV_CHATGPT_CACHE": str(tmp_path / "chatgpt"),
         "ONE_CONV_STATE_DIR": str(tmp_path / "state"), "AGENT_CONV_STATE_DIR": str(tmp_path / "state")}
@@ -255,9 +273,10 @@ def test_native_sync_remote_only_parity_and_updates(tmp_path, archive):
         client.put(*pack(old), metadata["revision"])
     assert client.read_capture(metadata["key"], metadata["revision"]) == old
     assert path.exists()  # The test never removes native data to prove remote reads.
-    reopened = SQLiteStore(str(store.engine.url))
-    assert reopened.read_conversation(metadata["key"]) == client.read_conversation(metadata["key"])
-    reopened.engine.dispose()
+    if store is not None:  # The Worker's index is not a file to reopen.
+        reopened = SQLiteStore(str(store.engine.url))
+        assert reopened.read_conversation(metadata["key"]) == client.read_conversation(metadata["key"])
+        reopened.engine.dispose()
     assert len(client.read_capture(metadata["key"])["turns"]) == 3
 
 
@@ -277,7 +296,7 @@ def test_auth_failure_and_unavailable_archive_are_visible(tmp_path, archive):
     assert list(client.list_conversations()) == []
 
 
-@pytest.mark.parametrize("source", ["cursor", "cursor-cli", "omp", "codex", "claude-chat"])
+@pytest.mark.parametrize("source", ["cursor", "cursor-cli", "omp", "agy", "codex", "claude-chat"])
 def test_other_sources_keep_native_thread_shape(tmp_path, archive, source):
     _, client, url = archive
     env = fixture_env(tmp_path)
@@ -307,6 +326,11 @@ def test_other_sources_keep_native_thread_shape(tmp_path, archive, source):
         _write_session(Path(env["OMP_HOME"]))
         project, text = CWD, "widget"
         native_root = "OMP_HOME"
+    elif source == "agy":
+        from test_agy import CWD, _write_conversation
+        _write_conversation(Path(env["ONE_CONV_AGY_HOME"]))
+        project, text = CWD, "widget"
+        native_root = "ONE_CONV_AGY_HOME"
     elif source == "codex":
         project, text, native_root = "/example/codex-fixture", "Quartz", "CODEX_HOME"
         write_codex(env)
@@ -732,6 +756,60 @@ def test_capture_keeps_a_claude_cwd_its_project_folder_name_encodes(tmp_path, mo
     handle.path.rename(moved)
     relocated = dataclasses.replace(handle, path=moved, project_cwd="/example/ancestry/worktree")
     assert sync.capture(reader, relocated, "origin")["cwd"] == "/example/ancestry/worktree"
+
+
+def test_encode_path_turns_every_non_alphanumeric_character_into_a_dash(tmp_path):
+    reader = load_sync_script().load_reader()
+    assert reader._encode_path("/Drive/me@mail.com/Mon Drive/a_b") == "-Drive-me-mail-com-Mon-Drive-a-b"
+
+
+def test_capture_keeps_a_session_copied_into_a_folder_whose_name_has_spaces_and_at_signs(tmp_path, monkeypatch):
+    """A session copied into a moved project keeps only the old cwd; the new folder's name pins the listed one."""
+    sync, reader, handle = claude_handle(tmp_path, monkeypatch)
+    moved_cwd = "/Drive/me@mail.com/Mon Drive/ancestry"
+    folder = handle.path.parent.parent / "-Drive-me-mail-com-Mon-Drive-ancestry"
+    folder.mkdir()
+    copied = folder / handle.path.name
+    shutil.copy(handle.path, copied)
+    listed = dataclasses.replace(handle, path=copied, project_cwd=moved_cwd)
+    assert sync.capture(reader, listed, "origin")["cwd"] == moved_cwd
+
+
+def sync_while_written(tmp_path, monkeypatch, client, writing):
+    """One in-process sync of the Claude fixture; with `writing`, an agent appends to it mid-capture."""
+    sync, reader, handle = claude_handle(tmp_path, monkeypatch)
+    summary = reader._handle_summary
+
+    def append_then_summarize(parsed, cache):
+        with handle.path.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "cwd": "/example/ancestry", "message": {"content": "more"}}) + "\n")
+        return summary(parsed, cache)
+
+    if writing:
+        monkeypatch.setattr(reader, "_handle_summary", append_then_summarize)
+    args = types.SimpleNamespace(source=["claude"], project=None, limit=0, lane="", free_older_than=None)
+    lock = tmp_path / "sync.lock"
+    lock.touch()
+    return sync.sync(reader, client, "origin", args, lock)
+
+
+def test_sync_defers_a_session_written_during_capture(tmp_path, monkeypatch, archive):
+    _, client, _url = archive
+    result, _failures = sync_while_written(tmp_path, monkeypatch, client, writing=True)
+    assert result == {"uploaded": 0, "unchanged": 0, "busy": 1}
+
+
+def test_sync_reports_no_failure_for_a_session_written_during_capture(tmp_path, monkeypatch, archive):
+    _, client, _url = archive
+    _result, failures = sync_while_written(tmp_path, monkeypatch, client, writing=True)
+    assert failures == []
+
+
+def test_sync_uploads_a_deferred_session_once_it_is_idle(tmp_path, monkeypatch, archive):
+    _, client, _url = archive
+    sync_while_written(tmp_path, monkeypatch, client, writing=True)
+    result, _failures = sync_while_written(tmp_path, monkeypatch, client, writing=False)
+    assert result == {"uploaded": 1, "unchanged": 0}
 
 
 def test_capture_refuses_a_cursor_cli_chat_whose_captured_meta_has_no_cwd(tmp_path, monkeypatch):
@@ -1223,6 +1301,7 @@ def test_project_directories_sharing_a_cwd_list_each_thread_once(tmp_path, archi
 
 def test_one_unreadable_archived_conversation_does_not_hide_other_results(tmp_path, archive):
     store, client, url = archive
+    local_store(store)
     env = fixture_env(tmp_path)
     first = write_claude(env)
     first.with_name("session-two.jsonl").write_text(first.read_text().replace("forty-two", "forty-three"))
@@ -1241,6 +1320,7 @@ def test_one_unreadable_archived_conversation_does_not_hide_other_results(tmp_pa
 def one_broken_archived(tmp_path, archive):
     """Two Claude sessions held only in the archive, the second one's turns lost (HTTP 404)."""
     store, client, url = archive
+    local_store(store)
     env = fixture_env(tmp_path)
     first = write_claude(env)
     first.with_name("session-two.jsonl").write_text(first.read_text().replace("forty-two", "forty-three"))

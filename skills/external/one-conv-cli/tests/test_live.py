@@ -36,7 +36,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import claude, codex, cursor, install, omp, router
+from one_conv.live import agy, claude, codex, cursor, install, omp, router
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession, envelope, is_session_id, parse_address
 
@@ -46,10 +46,14 @@ CLI = Path(__file__).resolve().parents[1] / "one_conv_cli.py"
 
 @pytest.fixture
 def homes(tmp_path, monkeypatch):
+    # A touched lock file stands for one a running Codex holds; test_codex_locks probes real ones.
+    monkeypatch.setattr(codex, "lock_held", lambda path: True)
     for name, var in (("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME"), ("omp", "OMP_HOME"),
                       ("cursor", "ONE_CONV_CURSOR_HOME"), ("live", "ONE_CONV_LIVE_DIR")):
         (tmp_path / name).mkdir()
         monkeypatch.setenv(var, str(tmp_path / name))
+    # This machine's running Cursor CLI chats stay out of the isolated homes.
+    monkeypatch.setattr(cursor, "_agent_pids", lambda: [])
     return tmp_path
 
 
@@ -228,6 +232,21 @@ def test_claude_session_picks_up_a_rename_made_after_the_last_read(homes):
     assert claude.list_sessions()[0].title == "second"
 
 
+def test_claude_skips_a_headless_print_run(homes):
+    _claude_record(homes, os.getpid(), entrypoint="sdk-cli")
+    assert claude.list_sessions() == []
+
+
+def test_claude_skips_an_agent_sdk_program(homes):
+    _claude_record(homes, os.getpid(), entrypoint="sdk-ts")
+    assert claude.list_sessions() == []
+
+
+def test_claude_lists_a_terminal_session(homes):
+    _claude_record(homes, os.getpid(), entrypoint="cli")
+    assert [s.address for s in claude.list_sessions()] == ["claude:c1"]
+
+
 def test_claude_skips_exited_session(homes, dead_pid):
     _claude_record(homes, dead_pid)
     assert claude.list_sessions() == []
@@ -254,6 +273,25 @@ def test_codex_lists_loaded_thread_with_name(homes):
         (f"codex:{THREAD}", "Fix tests", "/work/api")]
 
 
+def _silent_for_hours(homes, hours, thread_id=THREAD):
+    """Back-dates the thread's rollout, as a thread nobody wrote to for `hours`."""
+    for path in (homes / "codex" / "sessions").rglob(f"rollout-*{thread_id}.jsonl"):
+        then = time.time() - hours * 3600
+        os.utime(path, (then, then))
+
+
+def test_codex_hides_a_thread_silent_for_hours(homes):
+    _codex_thread(homes)
+    _silent_for_hours(homes, 3)
+    assert codex.list_sessions() == []
+
+
+def test_codex_lists_a_thread_written_recently(homes):
+    _codex_thread(homes)
+    _silent_for_hours(homes, 1)
+    assert [s.address for s in codex.list_sessions()] == [f"codex:{THREAD}"]
+
+
 def test_codex_ignores_bookkeeping_locks(homes):
     (homes / "codex" / "thread-writer-locks").mkdir()
     (homes / "codex" / "thread-writer-locks" / ".coordination.lock").touch()
@@ -272,12 +310,18 @@ def run_stub(monkeypatch):
     return calls
 
 
-def test_codex_delivers_through_codex_queue(run_stub):
+@pytest.fixture
+def no_pane(monkeypatch):
+    """The Codex thread runs in no tmux pane one-conv can name."""
+    monkeypatch.setattr(codex.attach, "exact_pane", lambda session: None)
+
+
+def test_codex_delivers_through_codex_queue(run_stub, no_pane):
     codex.deliver(LiveSession("codex", THREAD, status="loaded"), "hello")
     assert run_stub[0][0] == ["codex", "queue", "--thread", THREAD, "--message", "hello"]
 
 
-def test_codex_reports_queue_for_unloaded_thread(run_stub):
+def test_codex_reports_queue_for_unloaded_thread(run_stub, no_pane):
     status = codex.deliver(LiveSession("codex", THREAD, status="not loaded"), "hello")
     assert status == "queued until the thread is resumed"
 
@@ -331,66 +375,6 @@ def test_cursor_stop_hook_hands_each_message_over_once(homes):
     assert _hook() == {}
 
 
-@pytest.fixture
-def spawned_cursor(homes, monkeypatch):
-    """Chat k1 runs in a spawned tmux session; tmux records what is typed into it."""
-    from one_conv.live import spawn
-    (homes / "live" / "spawned.json").write_text(json.dumps({"oneconv-cursor-1": {"address": "cursor:k1"}}))
-    monkeypatch.setattr(spawn, "_alive", lambda name: True)
-    typed = []
-    monkeypatch.setattr(spawn, "type_into", lambda name, text: typed.append((name, text)))
-    monkeypatch.setattr(spawn, "screen", lambda name: "→ Add a follow-up")
-    _hook()
-    return typed
-
-
-@pytest.fixture
-def busy_cursor(spawned_cursor, monkeypatch):
-    """The spawned chat is mid-turn: its footer offers ctrl+c."""
-    from one_conv.live import spawn
-    monkeypatch.setattr(spawn, "screen", lambda name: f"→ Add a follow-up  {cursor.BUSY_MARK}")
-    return spawned_cursor
-
-
-@pytest.fixture
-def turn_ends_while_queueing(spawned_cursor, monkeypatch):
-    """The chat looks busy at the first look and idle at the next, as when its turn ends meanwhile."""
-    from one_conv.live import spawn
-    screens = iter([cursor.BUSY_MARK, ""])
-    monkeypatch.setattr(spawn, "screen", lambda name: next(screens))
-    return spawned_cursor
-
-
-def test_cursor_delivery_to_a_spawned_chat_types_into_its_pane(spawned_cursor):
-    cursor.deliver(cursor.list_sessions()[0], "one")
-    assert spawned_cursor == [("oneconv-cursor-1", "one")]
-
-
-def test_cursor_delivery_to_a_spawned_chat_leaves_the_inbox_empty(spawned_cursor):
-    cursor.deliver(cursor.list_sessions()[0], "one")
-    assert _hook() == {}
-
-
-def test_cursor_delivery_to_a_busy_spawned_chat_types_nothing(busy_cursor):
-    cursor.deliver(cursor.list_sessions()[0], "one")
-    assert busy_cursor == []
-
-
-def test_cursor_delivery_to_a_busy_spawned_chat_waits_for_the_stop_hook(busy_cursor):
-    cursor.deliver(cursor.list_sessions()[0], "one")
-    assert _hook() == {"followup_message": "one"}
-
-
-def test_cursor_delivery_types_when_the_turn_ends_while_queueing(turn_ends_while_queueing):
-    cursor.deliver(cursor.list_sessions()[0], "one")
-    assert turn_ends_while_queueing == [("oneconv-cursor-1", "one")]
-
-
-def test_cursor_delivery_withdraws_the_queued_copy_it_typed(turn_ends_while_queueing):
-    cursor.deliver(cursor.list_sessions()[0], "one")
-    assert _hook() == {}
-
-
 def test_cursor_stop_hook_registers_chat(homes):
     _hook()
     assert [(s.address, s.cwd) for s in cursor.list_sessions()] == [("cursor:k1", "/work/ui")]
@@ -413,6 +397,59 @@ def test_an_agent_cli_chat_publishes_its_stored_title(homes):
 def test_a_chat_the_agent_cli_never_stored_is_labelled_cursor_ide(homes):
     _hook()
     assert cursor.list_sessions()[0].product == "cursor-ide"
+
+
+def _stub_agent_process(monkeypatch, chat="k1", cwd="/work/ui"):
+    """One running `agent` CLI process (pid 700) that holds `chat` open in `cwd`."""
+    monkeypatch.setattr(cursor, "_agent_pids", lambda: [700])
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, f"p700\nfcwd\nn{cwd}\nf12\nn/Users/u/.cursor/chats/d5d6/{chat}/store.db\n", ""))
+
+
+def test_running_agent_cli_chat_is_listed_before_its_first_turn_ends(homes, monkeypatch):
+    _stub_agent_process(monkeypatch)
+    assert [s.address for s in cursor.list_sessions()] == ["cursor:k1"]
+
+
+def test_running_agent_cli_chat_reports_its_process_cwd(homes, monkeypatch):
+    _stub_agent_process(monkeypatch, cwd="/work/staking")
+    assert cursor.list_sessions()[0].cwd == "/work/staking"
+
+
+def test_running_agent_cli_chat_replaces_its_stop_hook_record(homes, monkeypatch):
+    _hook("k1")
+    _stub_agent_process(monkeypatch)
+    assert [(s.address, s.status) for s in cursor.list_sessions()] == [("cursor:k1", "running")]
+
+
+def test_message_to_running_agent_cli_chat_waits_for_its_stop_hook(homes, monkeypatch):
+    _stub_agent_process(monkeypatch)
+    cursor.deliver(cursor.list_sessions()[0], "brief")
+    assert _hook("k1") == {"followup_message": "brief"}
+
+
+def test_agent_process_without_an_open_chat_is_not_listed(homes, monkeypatch):
+    monkeypatch.setattr(cursor, "_agent_pids", lambda: [700])
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, "p700\nfcwd\nn/work\n", ""))
+    assert cursor.list_sessions() == []
+
+
+def test_agent_pids_are_read_from_the_process_table(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, "  1 /sbin/launchd\n700 /opt/cursor/cursor-agent\n701 /usr/bin/ssh-agent\n", ""))
+    assert cursor._agent_pids() == [700]
+
+
+def test_agent_symlink_to_cursor_agent_is_the_cursor_cli(tmp_path):
+    (tmp_path / "cursor-agent").touch()
+    (tmp_path / "agent").symlink_to(tmp_path / "cursor-agent")
+    assert cursor.is_cursor_agent(str(tmp_path / "agent"))
+
+
+def test_unrelated_agent_binary_is_not_the_cursor_cli(tmp_path):
+    (tmp_path / "agent").touch()
+    assert not cursor.is_cursor_agent(str(tmp_path / "agent"))
 
 
 def _inbox_with_bad_file(homes):
@@ -440,6 +477,169 @@ def test_cursor_stop_hook_ignores_path_like_conversation_id(homes):
 
 def test_cursor_stop_hook_without_conversation_does_nothing(homes):
     assert cursor.run_stop_hook({}) == {}
+
+
+# --- Antigravity CLI (agy) ------------------------------------------------------------------
+
+AGY_ID = "0a9e7c1d-0000-4000-8000-000000000001"
+
+
+def _agy_hook(event, pid=None, conversation_id=AGY_ID, token=None):
+    payload = {"conversationId": conversation_id, "hookEventName": event, "cwd": "/work/agy",
+               "workspacePaths": ["/work/agy"]}
+    return agy.run_hook(payload, pid or os.getpid(), token)
+
+
+class _LanguageServer:
+    """A stand-in for agy's plain-HTTP language server that records each request."""
+
+    def __init__(self, token="tok"):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.headers.get("x-antigravity-csrf-token") != token:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                requests.append((self.path, body))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("localhost", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+@pytest.fixture
+def language_server(monkeypatch):
+    server = _LanguageServer()
+    monkeypatch.setattr(agy, "_listening_ports", lambda pid: [server.port])
+    yield server
+    server.close()
+
+
+def test_agy_hook_registers_conversation(homes):
+    _agy_hook("SessionStart")
+    assert [(s.address, s.cwd) for s in agy.list_sessions()] == [(f"agy:{AGY_ID}", "/work/agy")]
+
+
+def test_agy_hook_before_a_model_call_injects_queued_messages_as_user_turns(homes):
+    _agy_hook("SessionStart")
+    for text in ("one", "two"):
+        agy.deliver(agy.list_sessions()[0], text)
+    assert _agy_hook("PreInvocation") == {"injectSteps": [{"userMessage": "one"}, {"userMessage": "two"}]}
+
+
+def test_agy_hook_at_turn_end_continues_with_queued_messages(homes):
+    _agy_hook("SessionStart")
+    agy.deliver(agy.list_sessions()[0], "one")
+    assert _agy_hook("Stop") == {"decision": "continue", "reason": "one"}
+
+
+def test_agy_hook_hands_each_message_over_once(homes):
+    _agy_hook("SessionStart")
+    agy.deliver(agy.list_sessions()[0], "one")
+    _agy_hook("PreInvocation")
+    assert _agy_hook("Stop") == {}
+
+
+def test_agy_hook_at_turn_end_marks_session_idle(homes):
+    _agy_hook("Stop")
+    assert agy.list_sessions()[0].status == "idle"
+
+
+def test_agy_new_conversation_in_the_same_process_replaces_the_old_one(homes):
+    _agy_hook("SessionStart", conversation_id="first-conversation")
+    _agy_hook("SessionStart")
+    assert [s.id for s in agy.list_sessions()] == [AGY_ID]
+
+
+def test_agy_hook_ignores_path_like_conversation_id(homes):
+    assert _agy_hook("SessionStart", conversation_id="../../escape") == {}
+
+
+def test_agy_skips_exited_process(homes, dead_pid):
+    _agy_hook("SessionStart", pid=dead_pid)
+    assert agy.list_sessions() == []
+
+
+def test_agy_session_takes_the_indexed_title(homes):
+    import sqlite3
+    (homes / "agy-home").mkdir()
+    with sqlite3.connect(homes / "agy-home" / "conversation_summaries.db") as conn:
+        conn.execute("CREATE TABLE conversation_summaries (conversation_id text, title text, preview text)")
+        conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (AGY_ID, "", "Fix the widget"))
+    _agy_hook("SessionStart")
+    assert agy.list_sessions()[0].title == "Fix the widget"
+
+
+def test_agy_delivery_without_a_known_server_waits_for_a_hook(homes):
+    _agy_hook("Stop")
+    assert agy.deliver(agy.list_sessions()[0], "hello") == "queued until this session's next model call or turn end"
+
+
+def test_agy_delivery_refuses_empty_text(homes):
+    _agy_hook("Stop")
+    with pytest.raises(ValueError):
+        agy.deliver(agy.list_sessions()[0], "")
+
+
+def test_agy_hook_with_launch_token_records_the_language_server(homes, language_server):
+    _agy_hook("SessionStart", token="tok")
+    assert agy.list_sessions()[0].delivery == "language server"
+
+
+def test_agy_delivery_through_language_server_sends_a_user_message(homes, language_server):
+    _agy_hook("SessionStart", token="tok")
+    agy.deliver(agy.list_sessions()[0], "hello")
+    assert language_server.requests[-1] == (agy.CASCADE_SEND, {"cascadeId": AGY_ID, "items": [{"text": "hello"}]})
+
+
+def test_agy_delivery_through_language_server_leaves_inbox_empty(homes, language_server):
+    _agy_hook("SessionStart", token="tok")
+    agy.deliver(agy.list_sessions()[0], "hello")
+    assert not agy.inbox(AGY_ID).exists()
+
+
+def test_agy_delivery_falls_back_to_inbox_when_server_is_gone(homes, language_server):
+    _agy_hook("SessionStart", token="tok")
+    language_server.close()
+    language_server.server.server_close()
+    assert agy.deliver(agy.list_sessions()[0], "hello").startswith("queued")
+
+
+def test_agy_hook_with_a_wrong_token_finds_no_server(homes, language_server):
+    _agy_hook("SessionStart", token="other")
+    assert agy.list_sessions()[0].delivery == "lifecycle hook"
+
+
+def test_agy_hook_script_runs_without_uv(homes):
+    agy.deliver(router.resolve(f"agy:{AGY_ID}", sessions=[LiveSession("agy", AGY_ID)]), "hello")
+    script = Path(agy.__file__).with_name("agy_hook.py")
+    result = subprocess.run([sys.executable, "-I", str(script)], input=json.dumps(
+        {"conversationId": AGY_ID, "hookEventName": "PreInvocation", "cwd": "/work/agy"}),
+        capture_output=True, text=True, check=True, env={**os.environ, "ONE_CONV_LIVE_DIR": str(homes / "live")})
+    assert json.loads(result.stdout) == {"injectSteps": [{"userMessage": "hello"}]}
+
+
+def test_agy_launch_passes_the_same_token_to_flag_and_hook(homes):
+    argv, env = agy.launch_command(["--model", "flash"])
+    assert argv == ["agy", f"--csrf_token={env[agy.TOKEN_ENV]}", "--model", "flash"]
+
+
+def test_agy_hook_command_keeps_agy_as_parent(homes):
+    assert agy.hook_command("/usr/bin/python3", Path("/x/agy_hook.py")) == "exec /usr/bin/python3 -I /x/agy_hook.py"
 
 
 # --- routing and identity ---------------------------------------------------------------
@@ -754,6 +954,38 @@ def test_whoami_cursor_cli_chat_from_open_store(homes, monkeypatch):
     assert router.whoami(pid=100).address == "cursor:b1bf197e-7306"
 
 
+def test_whoami_cursor_cli_started_through_agent_symlink(homes, monkeypatch, tmp_path):
+    (tmp_path / "cursor-agent").touch()
+    (tmp_path / "agent").symlink_to(tmp_path / "cursor-agent")
+    commands = {100: f"900 python3", 900: f"1 {tmp_path / 'agent'}"}
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, commands.get(int(argv[-1]), "") if argv[0] == "ps"
+        else "p900\nf12\nn/Users/u/.cursor/chats/d5d6/b1bf197e-7306/store.db\n", ""))
+    assert router.whoami(pid=100).address == "cursor:b1bf197e-7306"
+
+
+def test_whoami_agy_mcp_server_finds_registered_conversation(homes, monkeypatch):
+    _agy_hook("SessionStart", pid=900)
+    monkeypatch.setattr(router, "_process", lambda pid: {100: (900, "python3")}.get(pid, (1, "agy")))
+    assert router.whoami(pid=100).address == f"agy:{AGY_ID}"
+
+
+def test_whoami_agy_shell_uses_conversation_env(homes, monkeypatch):
+    monkeypatch.setattr(router, "_process", lambda pid: {100: (900, "zsh")}.get(pid, (1, "agy")))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", AGY_ID)
+    assert router.whoami(pid=100).address == f"agy:{AGY_ID}"
+
+
+def test_resolve_closed_agy_conversation_waits_for_its_resume(homes):
+    (homes / "agy-home" / "brain" / AGY_ID).mkdir(parents=True)
+    assert router.resolve(f"agy:{AGY_ID}", sessions=[]).status == "not running"
+
+
+def test_resolve_unknown_agy_conversation_is_refused(homes):
+    with pytest.raises(router.LiveError):
+        router.resolve(f"agy:{AGY_ID}", sessions=[])
+
+
 def test_whoami_plain_terminal_is_user(homes, monkeypatch):
     monkeypatch.setattr(router, "_process", lambda pid: (1, "zsh"))
     assert router.whoami(pid=100) is None
@@ -764,6 +996,28 @@ def test_whoami_plain_terminal_is_user(homes, monkeypatch):
 
 def _step(summary_part):
     return next(step for step in install.plan(["one-conv"]) if summary_part in step.summary)
+
+
+def _codex_step():
+    return next(step for step in install.plan(["one-conv"]) if step.harness == "codex")
+
+
+def test_install_step_without_its_cli_is_unavailable():
+    assert not _codex_step().available(which=lambda name: None)
+
+
+def test_install_step_with_its_cli_is_available():
+    assert _codex_step().available(which=lambda name: f"/usr/bin/{name}")
+
+
+def test_install_file_step_needs_no_cli():
+    assert _step("stop hook").available(which=lambda name: None)
+
+
+def test_install_lists_a_missing_harness_cli_as_skipped(homes, monkeypatch):
+    monkeypatch.setattr(install.shutil, "which", lambda name, **kw: None if name == "codex" else f"/usr/bin/{name}")
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["install", "--harness", "codex"])
+    assert "skipped  [codex] codex is not installed" in result.output
 
 
 def test_install_inbound_setting_keeps_other_settings(homes):
@@ -799,8 +1053,67 @@ def test_install_detects_mcp_registered_from_another_checkout(monkeypatch):
     assert not install._registered(["claude", "mcp", "get", "one-conv"], ["uv", "run", "--script", "/new/one-conv", "mcp"])
 
 
+def test_install_accepts_mcp_registered_through_a_symlinked_launcher(monkeypatch, tmp_path):
+    (tmp_path / "one_conv_cli.py").touch()
+    (tmp_path / "one-conv").symlink_to(tmp_path / "one_conv_cli.py")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
+        a, 0, f"Command: uv\nArgs: run --script {tmp_path / 'one-conv'} mcp", ""))
+    assert install._registered(["claude", "mcp", "get", "one-conv"],
+                               ["uv", "run", "--script", str(tmp_path / "one_conv_cli.py"), "mcp"])
+
+
+def test_install_cursor_mcp_through_a_symlinked_launcher_is_done(homes, tmp_path):
+    (tmp_path / "one_conv_cli.py").touch()
+    (tmp_path / "one-conv").symlink_to(tmp_path / "one_conv_cli.py")
+    (homes / "cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {"one-conv": {
+        "command": "uv", "args": ["run", "--script", str(tmp_path / "one-conv"), "mcp"]}}}))
+    step = next(s for s in install.plan(["uv", "run", "--script", str(tmp_path / "one_conv_cli.py")])
+                if "MCP server to " + str(homes / "cursor") in s.summary)
+    assert step.done()
+
+
+def test_install_cursor_tool_allowlist_keeps_other_permissions(homes):
+    (homes / "cursor" / "cli-config.json").write_text(json.dumps({"permissions": {"allow": ["Shell(ls)"], "deny": []}}))
+    _step("allow the one-conv tools").apply()
+    assert json.loads((homes / "cursor" / "cli-config.json").read_text())["permissions"]["allow"][:2] == [
+        "Shell(ls)", "Mcp(one-conv:send_message)"]
+
+
+def test_install_cursor_tool_allowlist_is_done_after_apply(homes):
+    step = _step("allow the one-conv tools")
+    step.apply()
+    assert step.done()
+
+
 def test_install_omp_extension_is_done_after_apply(homes):
     step = _step("relay extension")
+    step.apply()
+    assert step.done()
+
+
+def test_install_agy_mcp_entry_in_an_empty_config(homes):
+    (homes / "agy-config").mkdir()
+    (homes / "agy-config" / "mcp_config.json").write_text("")
+    _step("MCP server to " + str(homes / "agy-config")).apply()
+    assert json.loads((homes / "agy-config" / "mcp_config.json").read_text())["mcpServers"]["one-conv"] == {
+        "command": "one-conv", "args": ["mcp"]}
+
+
+def test_install_agy_hooks_keep_other_hooks(homes):
+    (homes / "agy-config").mkdir()
+    (homes / "agy-config" / "hooks.json").write_text(json.dumps({"lint": {"Stop": [{"command": "lint"}]}}))
+    _step("relay lifecycle hooks").apply()
+    assert sorted(json.loads((homes / "agy-config" / "hooks.json").read_text())) == ["lint", agy.HOOK_NAME]
+
+
+def test_install_agy_hooks_cover_every_delivery_point(homes):
+    _step("relay lifecycle hooks").apply()
+    assert sorted(json.loads((homes / "agy-config" / "hooks.json").read_text())[agy.HOOK_NAME]) == [
+        "PreInvocation", "SessionStart", "Stop"]
+
+
+def test_install_agy_hooks_are_done_after_apply(homes):
+    step = _step("relay lifecycle hooks")
     step.apply()
     assert step.done()
 

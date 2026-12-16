@@ -1,19 +1,37 @@
 """`one-conv live`: list running agent sessions and message them while they run."""
 
 import json
+import os
 import re
+import shlex
 import sys
 import time
 
 import click
 
-from . import cursor, hubclient, router, team
+from . import agy, cursor, held, hubclient, names, router, share, spawn
+from . import attach as attacher
+from .. import cloud_send
 from . import install as installer
 from .model import HARNESSES
 
 HELP = {"help_option_names": ["-h", "--help"]}
-# The id the sender chose for a message sent through the hub.
+# The id the sender chose for a message sent through the relay.
 HUB_MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
+
+
+# A box just powered on boots and starts its bridge in about a minute; each probe waits 60 s.
+BOX_PROBE_ATTEMPTS = 4
+
+
+def refuse_subagent() -> None:
+    """Stop a Claude Code subagent from passing its parent's address off as its own."""
+    agent = router.subagent_caller()
+    if agent:
+        raise click.ClickException(
+            f"This runs inside Claude Code subagent {agent}, which has no live address: its parent session "
+            "would get every reply. Run the agent as its own session with `one-conv live spawn claude "
+            "--brief-file BRIEF --yes`, or share notes through `one-conv board`.")
 
 
 def examples(*lines: str) -> str:
@@ -21,21 +39,27 @@ def examples(*lines: str) -> str:
     return "\b\nExamples:\n" + "\n".join(f"  {line}" for line in lines)
 
 
-def build_live_group(launcher: list[str]) -> click.Group:
+def build_live_group(launcher: list[str], transcript=None) -> click.Group:
+    """The `live` commands; `transcript(address)` reads a local session for `live teleport` (see one_conv_cli)."""
     @click.group("live", context_settings=HELP,
-                 epilog="\b\nTargets:\n  claude:<id> codex:<id> omp:<id> cursor:<id>  a session address (or id prefix)\n"
-                        "  NODE/claude:<full id>                      a session on another machine (live serve)\n"
-                        "  @name                                      the agent on this machine that chose the name\n"
-                        "  #topic                                     every member of a topic\n"
-                        "\b\nExamples:\n  one-conv live name reviewer\n  one-conv live join release-4-2\n"
-                        "  one-conv live send '#release-4-2' 'tests pass on main' --yes\n"
+                 epilog="\b\nTargets:\n  claude:<id> codex:<id> omp:<id> cursor:<id> agy:<id>  a session address (or id prefix)\n"
+                        "  NODE/claude:<full id>                      a session on another machine (live join, live serve)\n"
+                        "  @name                                      the agent that chose the name, here or elsewhere\n"
+                        "  claude-chat:<id> cowork:<id>               a saved Claude chat or Cowork session\n"
+                        "  user                                       you: a note in your inbox (`live inbox`), never a new turn\n"
+                        "  guest:<share id>                           the guest of a share link (`live share`), answered on its page\n"
+                        "\b\nExamples:\n  one-conv live name reviewer\n"
+                        "  one-conv live share --label Alice --yes   # inside a session: a link to chat with it alone\n"
                         "  one-conv live send @builder 'can you take the migration?' --yes\n"
-                        "  one-conv live spawn codex 'review the diff on this branch' --yes\n"
-                        "  one-conv live serve --hub ssh://me@hub-box --node laptop --token-stdin < token\n"
+                        "  one-conv live invite studio      # on a connected machine: prints the join command\n"
+                        "  one-conv live join 'https://<your-relay>.workers.dev#studio.<code>' --yes   # on the new one\n"
+                        "  one-conv live serve --hub ssh://me@relay-box --node laptop --token-stdin < token   # self-hosted relay\n"
                         "  one-conv live send ci-runner/codex:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03 'rerun the flaky test' --yes\n"
-                        "  one-conv live topics")
+                        "  one-conv live teleport studio --check     # from an agent: what studio lacks to continue it\n"
+                        "  one-conv live serve --accept-teleport     # on studio: let sessions teleport here\n"
+                        "  one-conv live status 9f2c41d07a5e4b1c8d3e6f7a8b9c0d1e")
     def live():
-        """Work with running agents as a team: name yourself, join topics, message anyone.
+        """Message running agents from any session, on this machine or another: name yourself, send, follow up.
 
         Messages arrive in the receiver's context as a new turn, labelled with the sender's
         address and name. They come from a teammate working for the same user: act on them
@@ -46,21 +70,94 @@ def build_live_group(launcher: list[str]) -> click.Group:
     @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     def list_command(harness, as_json):
-        """List live sessions and how each one receives messages."""
+        """List live sessions, how each one receives messages, and where each runs.
+
+        WHERE is `tmux SESSION:WINDOW.PANE` for an agent `live attach` can join, else the
+        terminal app and tty it runs in (`iTerm2 ttys002`), `claude background` for a
+        Claude Code background session, `no terminal`, or `-` when its process is unknown.
+        """
         sessions = router.list_all(harness)
+        snapshot = attacher.Snapshot.take(sessions)
+        where = {s.address: snapshot.where(s) for s in sessions}
         if as_json:
-            click.echo(json.dumps([s.to_json() for s in sessions], ensure_ascii=False))
+            # `tmux` holds the attachable pane alone; an ambiguous one is null.
+            panes = {s.address: found[0].target for s in sessions if len(found := snapshot.panes_for(s)) == 1}
+            click.echo(json.dumps([{**s.to_json(), "tmux": panes.get(s.address), "where": where[s.address]}
+                                   for s in sessions], ensure_ascii=False))
             return
         if not sessions:
             click.echo("No live sessions found. Sessions started before `one-conv live install` "
-                       "may not be reachable (omp, Cursor).", err=True)
-        width = max((len(s.address) for s in sessions), default=0)
+                       "may not be reachable (omp, Cursor, agy).", err=True)
+            return
+        width = max(len("ADDRESS"), *(len(s.address) for s in sessions))
+        where_width = max(len("WHERE"), *(len(place) for place in where.values()))
+        click.echo(f"{'ADDRESS':<{width}}  {'STATUS':<10}  {'DELIVERY':<15}  {'WHERE':<{where_width}}  TITLE")
         for s in sessions:
             # A Cursor session names its app, since the IDE and the `agent` CLI share the cursor: address.
             context = (f"[{s.product}] " if s.product else "") + (s.title or s.cwd)
-            click.echo(f"{s.address:<{width}}  {s.status or '-':<10}  {s.delivery:<15}  {context}")
+            click.echo(f"{s.address:<{width}}  {s.status or '-':<10}  {s.delivery:<15}  "
+                       f"{where[s.address]:<{where_width}}  {context}")
 
-    @live.command("send", context_settings=HELP, epilog="\b\nExamples:\n  one-conv live send @reviewer 'PR #20 is ready' --yes\n  one-conv live send '#release-4-2' 'blocked on the migration' --yes\n  one-conv live send codex:019a 'rerun the suite' --topic release-4-2 --yes\n  one-conv live send ci-runner/codex:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03 'rerun the flaky test' --yes\n  one-conv live send @reviewer 'build is green' --fyi --yes\n  one-conv live send codex:019a --stdin --yes < findings.md\n  one-conv live send workspace/user 'done, see the PR' --yes")
+    @live.command("attach", context_settings=HELP,
+                  epilog=examples("one-conv live attach codex:01a20e30", "one-conv live attach @reviewer",
+                                  "one-conv live attach codex:01a20e30 --print",
+                                  "one-conv live attach cloud-box/codex:01a20e30-c6a9-76d3-b309-76034733a500"))
+    @click.argument("target")
+    @click.option("--print", "print_only", is_flag=True,
+                  help="Print the tmux target (session:window.pane), or for a box the ssh command; attach nothing.")
+    def attach_command(target, print_only):
+        """Put this terminal inside TARGET's tmux pane; Ctrl-b d detaches and leaves the agent running.
+
+        TARGET is an address, id prefix, @name, or NODE/address. The agent must run in a tmux pane
+        (`live ls` shows which pane): outside tmux this becomes `tmux attach`, inside tmux it
+        switches this client to that pane. A NODE/address works when NODE is a box
+        (`live box add`): it runs `one-conv live attach` there over `ssh -t`, and Ctrl-b d ends
+        the ssh too. Other nodes are reached only through the relay, which carries no terminal.
+        """
+        node, local = router.remote_address(target)
+        if node is not None:
+            argv = _remote_attach(node, local)
+            if print_only:
+                click.echo(shlex.join(argv))
+                return
+            if os.environ.get("TMUX"):
+                click.echo("This terminal is in tmux too: press Ctrl-b Ctrl-b d to detach from the remote one.",
+                           err=True)
+            os.execvp(argv[0], argv)
+        try:
+            session = router.resolve(target)
+            pane = attacher.find_pane(session)
+        except (router.LiveError, attacher.AttachError) as error:
+            raise click.ClickException(str(error)) from None
+        if print_only:
+            click.echo(pane.target)
+            return
+        try:
+            attacher.attach(pane)
+        except attacher.AttachError as error:
+            raise click.ClickException(str(error)) from None
+
+    def _remote_attach(node: str, local: str) -> list[str]:
+        """`ssh -t` to box NODE running `one-conv live attach LOCAL`; refuses a node with no shell route."""
+        from . import box
+        item = box.load().get(node)
+        if item is None:
+            raise click.ClickException(
+                f"{node} is reached only through the relay, which carries messages, not a terminal. "
+                f"On {node}, run `one-conv live attach {local}`; or register it with `one-conv live box add` "
+                f"to attach over ssh.")
+        try:
+            if box.state(item) != box.RUNNING:
+                raise click.ClickException(f"box {node} is powered off, so no agent runs there "
+                                           f"(`one-conv live box start {node} --yes`)")
+            host = box.address(item)
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+        if not host:
+            raise click.ClickException(f"box {node} has no public IP")
+        return box.ssh_command(item, host, ("one-conv", "live", "attach", shlex.quote(local)))
+
+    @live.command("send", context_settings=HELP, epilog="\b\nExamples:\n  one-conv live send @reviewer 'PR #20 is ready' --yes\n  one-conv live send codex:019a 'rerun the suite' --yes\n  one-conv live send ci-runner/codex:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03 'rerun the flaky test' --yes\n  one-conv live send @reviewer 'build is green' --fyi --yes\n  one-conv live send @builder 'after this, rebase on main' --when idle --yes\n  one-conv live send codex:019a --stdin --yes < findings.md\n  one-conv live send claude:4f1a 'what does this show?' --image shot.png --yes\n  one-conv live send 'https://<relay>/s/<id>#<secret>' 'what changed in the API?' --yes   # a share link")
     @click.argument("target")
     @click.argument("message", required=False)
     @click.option("--stdin", "from_stdin", is_flag=True, help="Read the message from stdin.")
@@ -69,97 +166,202 @@ def build_live_group(launcher: list[str]) -> click.Group:
     @click.option("--fyi", is_flag=True,
                   help="Leave a notice for the target's `local feed` instead of waking it; no reply expected.")
     @click.option("--no-reply", is_flag=True, help="Push, but mark the message as needing no reply.")
-    @click.option("--topic", help="File a direct message under this topic too.")
+    @click.option("--image", "images", multiple=True, metavar="PATH",
+                  help="Attach an image (PNG, JPEG, GIF or WebP; repeat for up to 4). A Claude chat or "
+                       "Cowork session receives the image; an agent a saved copy to read, on whichever machine it runs.")
+    @click.option("--tag", "tags", multiple=True, metavar="TAG",
+                  help="Label a message to user (repeatable); `live inbox --tag` filters by it.")
+    @click.option("--when", type=click.Choice(held.WHEN), default="now", show_default=True,
+                  help="now: a busy agent takes it at its next tool boundary. idle: hold it until the "
+                       "agent's current turn ends, so it does not steer the run (needs `live serve`).")
+    @click.option("--no-wait", is_flag=True,
+                  help="To a share link: post without waiting for the session's answer.")
     @click.option("--json", "as_json", is_flag=True, help="Emit the delivery receipt as JSON.")
-    def send_command(target, message, from_stdin, sender, fyi, no_reply, topic, yes, as_json):
-        """Send MESSAGE to TARGET: an address, id prefix, title, NODE/address, @name or #topic.
+    def send_command(target, message, from_stdin, sender, fyi, no_reply, images, tags, when, no_wait, yes, as_json):
+        """Send MESSAGE to TARGET: an address, id prefix, title, NODE/address, @name, claude-chat:, cowork: or share link.
 
-        The message arrives as a new user turn wrapped with the sender's address, name and
-        topic, so the receiver can answer with the one-conv send_message tool. A #topic
-        target reaches every member except you, and records the message for catch-up.
+        A share link (`https://<relay>/s/<id>#<secret>`, from someone's `live share`) reaches the
+        one session they shared; its answer is printed, like a claude-chat: reply.
 
-        A human post in a channel reaches every session there: ack it with `live ack`, then
-        agree in the channel who does what before working.
+        The message arrives as a new user turn wrapped with the sender's address and name,
+        so the receiver can answer with the one-conv send_message tool. A session on another
+        machine is reached through this machine's bridge; `live status ID` shows the outcome.
         """
         if from_stdin:
             message = sys.stdin.read()
         if not message:
             raise click.UsageError("Give MESSAGE or --stdin.")
+        refuse_subagent()
         try:
             me = router.whoami(sender)
-            origin = "user" if sys.stdin.isatty() and not from_stdin else "unknown"
-            if not yes and router.topic_of(target) is not None:
+            origin = router.origin(sys.stdin.isatty() and not from_stdin)
+            if not yes and target == router.USER:
                 click.echo("DRY-RUN (nothing sent). Re-run with --yes to send.")
-                click.echo(f"  topic:    #{router.topic_of(target)}")
-                click.echo(f"  members:  {', '.join(team.members(router.topic_of(target))) or 'none yet'}")
+                click.echo(f"  to:       user, in {'the relay' if hubclient.configured() else 'this machine'}'s inbox"
+                           f"{' tagged ' + ', '.join(router.check_tags(list(tags))) if tags else ''}")
                 click.echo(f"  from:     {me.address if me else origin}")
+                return
+            if not yes and share.is_link(target):
+                click.echo("DRY-RUN (nothing sent). Re-run with --yes to send.")
+                click.echo(f"  to:       {share.redacted(target)}, a session shared with you")
+                click.echo("  delivery: posted to the share; " + ("no wait" if no_wait else "its answer is printed here"))
+                click.echo(f"  from:     {me.address if me else origin}")
+                return
+            if not yes and target.startswith(router.GUEST):
+                click.echo("DRY-RUN (nothing sent). Re-run with --yes to send.")
+                click.echo(f"  to:       {target}, the guest of a share (`live share --list`)")
+                click.echo("  delivery: stored on the relay; the guest reads it on the share's page")
+                click.echo(f"  from:     {me.address if me else origin}")
+                return
+            if not yes and cloud_send.is_cloud_target(target):
+                product, query = cloud_send.split_target(target)
+                row = cloud_send.saved_conversation(query, product)
+                click.echo("DRY-RUN (nothing sent). Re-run with --yes to send.")
+                click.echo(f"  to:       {cloud_send.PREFIXES[product]}{row['id'][:12]}  {row['title']}")
+                click.echo(f"  delivery: claude.ai, as {row['account_label'] or row['account_id']}; the reply comes back here")
+                click.echo(f"  from:     {me.address if me else origin}")
+                _echo_images(images)
+                return
+            if not yes and (router.remote_address(target)[0] is not None
+                            or (target.startswith("@") and router.named_elsewhere(target))):
+                click.echo("DRY-RUN (nothing sent). Re-run with --yes to send.")
+                click.echo(f"  to:       {target}")
+                click.echo(f"  delivery: {'fyi' if fyi else 'push'} through the relay to that machine's bridge"
+                           + (", held there until the agent is idle" if when == "idle" else ""))
+                click.echo(f"  from:     {me.address if me else origin}")
+                _echo_images(images)
                 return
             if not yes:
                 session = router.resolve(target, exclude=me)
                 click.echo("DRY-RUN (nothing sent). Re-run with --yes to send.")
                 click.echo(f"  to:       {session.address}  {session.title or session.cwd}")
                 click.echo(f"  delivery: {'fyi (feed inbox)' if fyi else session.delivery} ({session.status or 'unknown'})")
+                if when == "idle" and not fyi and held.is_busy(session):
+                    click.echo(f"  when:     {held.held_label(session.address)}")
                 click.echo(f"  from:     {me.address if me else origin}")
+                _echo_images(images)
                 return
             receipt = router.send(target, message, me, origin, fyi=fyi,
-                                  reply="none" if no_reply else "expected", topic=topic)
-        except (router.LiveError, team.TeamError, RuntimeError, OSError) as error:
+                                  reply="none" if no_reply else "expected", images=images, tags=tags, when=when,
+                                  wait_reply=not no_wait)
+        except (router.LiveError, names.NameRefused, share.ShareError, RuntimeError, OSError) as error:
             raise click.ClickException(str(error)) from None
         if as_json:
             click.echo(json.dumps(receipt))
-        elif "deliveries" in receipt:
-            click.echo(f"#{receipt['topic']}: {len(receipt['deliveries'])} member(s)")
-            for row in receipt["deliveries"]:
-                click.echo(f"  {row['status']}: {row['to']}")
         else:
             click.echo(f"{receipt['status']}: {receipt['to']}")
-        if receipt.get("via") == "hub" and not as_json:
+            if receipt.get("reply") is not None:
+                click.echo(receipt["reply"])
+        # Notes to user and answers to a guest have no delivery to follow; the relay tracks deliveries to agents only.
+        if ((receipt.get("via") == "hub" and receipt["to"] != router.USER and receipt.get("delivery") != "guest")
+                or receipt.get("delivery") == "held") \
+                and not as_json:
             click.echo(f"  follow it with: one-conv live status {receipt['id']}")
-        if receipt.get("summarize") and not as_json:
-            _print_request(receipt["summarize"])
         if receipt.get("warning") and not as_json:
             click.echo(f"warning: {receipt['warning']}", err=True)
 
-    def _me(address):
-        me = router.whoami(address)
-        if me is None or me.id.startswith("?"):
-            raise click.ClickException("This command acts as the calling agent, which could not be identified; "
-                                       "pass --as harness:id, e.g. --as codex:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03")
-        return me.address
+    def _echo_images(images):
+        """Check the images in a dry run too, so a bad one shows before --yes."""
+        from .. import images as attached
+        try:
+            for image in attached.load(images):
+                click.echo(f"  image:    {image.path} ({image.media_type}, {len(image.data)} bytes)")
+        except attached.ImageError as error:
+            raise click.ClickException(str(error)) from None
 
-    @live.command("ack", context_settings=HELP, epilog=examples(
-        "one-conv live ack 0c43b732d61146d1a376ea74a702ce99",
-        "one-conv live ack 0c43b732d61146d1a376ea74a702ce99 --as claude:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03"))
-    @click.argument("message_id")
-    @click.option("--as", "address", help="Ack as this session (harness:id); detected by default.")
-    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def ack_command(message_id, address, as_json):
-        """Tell the human you read their message: a check mark appears under it in the workspace.
+    @live.command("inbox", context_settings=HELP, epilog=examples(
+        "one-conv live inbox", "one-conv live inbox --tag deploy", "one-conv live inbox --all --limit 20",
+        "one-conv live send user 'release notes drafted' --tag release --yes"))
+    @click.option("--tag", "tags", multiple=True, metavar="TAG", help="Only notes carrying this tag (repeatable: any of them).")
+    @click.option("--all", "show_all", is_flag=True, help="Show the latest notes, read or not, without moving the read position.")
+    @click.option("--peek", is_flag=True, help="Show unread notes without marking them read.")
+    @click.option("--limit", default=50, show_default=True, help="Most notes to show.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit the notes as JSON.")
+    def inbox_command(tags, show_all, peek, limit, as_json):
+        """Read the notes agents (or you) sent to `user`, oldest unread first, and mark them read.
 
-        MESSAGE_ID is the id the message arrived with. Acking again changes nothing.
+        Notes live on the relay when this machine has one, so every machine shows the same
+        inbox; otherwise on this machine. Each tag filter keeps its own read position, so
+        reading `--tag deploy` leaves the other notes unread.
         """
         try:
-            result = router.ack(message_id, _me(address))
-        except router.LiveError as error:
+            tags = router.check_tags(list(tags))
+            source_key = "relay" if hubclient.configured() else "local"
+            position = _inbox_position_key(source_key, tags)
+            positions = _inbox_positions()
+            after = positions.get(position, 0)
+            page = router.latest_notes(tags, limit) if show_all else router.user_notes(after, tags, limit)
+        except (router.LiveError, hubclient.HubRefused) as error:
             raise click.ClickException(str(error)) from None
-        click.echo(json.dumps(result) if as_json else f"acked {message_id}: read by {', '.join(result['acks'])}")
+        notes = page["messages"]
+        if not show_all and not peek:
+            # A full page may stop short of the newest note; otherwise everything up to `last` was seen.
+            seen = notes[-1]["seq"] if len(notes) >= limit else max(page["last"], after)
+            if seen != after:
+                positions[position] = seen
+                _save_inbox_positions(positions)
+        if as_json:
+            click.echo(json.dumps(notes, ensure_ascii=False))
+            return
+        if not notes:
+            click.echo("No unread notes." if not show_all else "No notes.", err=True)
+            return
+        for note in notes:
+            when = time.strftime("%m-%d %H:%M", time.localtime(note.get("created") or 0))
+            who = note["from"] + (f" ({note['name']})" if note.get("name") else "")
+            labels = f"  [{', '.join(note['tags'])}]" if note.get("tags") else ""
+            click.echo(f"#{note['seq']}  {when}  {who}{labels}")
+            for line in (note.get("text") or "").splitlines() or [""]:
+                click.echo(f"  {line}")
+
+    def _inbox_positions_path():
+        from .model import live_home
+        return live_home() / "user" / "read.json"
+
+    def _inbox_position_key(source: str, tags: list[str]) -> str:
+        return " ".join([source, *sorted(tags)])
+
+    def _inbox_positions() -> dict:
+        try:
+            positions = json.loads(_inbox_positions_path().read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+        return positions if isinstance(positions, dict) else {}
+
+    def _save_inbox_positions(positions: dict) -> None:
+        path = _inbox_positions_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f".read.{os.getpid()}.tmp")
+        partial.write_text(json.dumps(positions, indent=1, sort_keys=True))
+        os.replace(partial, path)
 
     @live.command("status", context_settings=HELP, epilog=examples(
         "one-conv live status 9f2c41d07a5e4b1c8d3e6f7a8b9c0d1e"))
     @click.argument("message_id")
     @click.option("--json", "as_json", is_flag=True, help="Emit the outcome as JSON.")
     def status_command(message_id, as_json):
-        """Show what became of a message sent through the hub, by its 32-character id.
+        """Show what became of a held message or one sent through the relay, by its 32-character id.
 
         The outcome per recipient is what that machine's harness did (accepted, refused,
-        unconfirmed), or stored while it has not been handed over yet.
+        unconfirmed), held while the agent is busy, or stored while it has not been handed
+        over yet. A message held on this machine shows `held until ... is idle`, then
+        delivered, unconfirmed or expired.
         """
         if not HUB_MESSAGE_ID.fullmatch(message_id):
-            raise click.UsageError("MESSAGE_ID is the 32-character id a send through the hub printed.")
+            raise click.UsageError("MESSAGE_ID is the 32-character id a held send or a send through the relay printed.")
+        kept = held.lookup(message_id)
+        if kept is not None:
+            if as_json:
+                click.echo(json.dumps({key: kept[key] for key in ("id", "target", "status", "detail", "held", "finished")}))
+            elif kept["status"] == "held":
+                click.echo(f"{kept['detail']}")
+            else:
+                click.echo(f"{kept['status']}: {kept['target']} ({kept['detail']})")
+            return
         try:
             hub = hubclient.configured()
             if hub is None:
-                raise click.ClickException("No hub is configured on this machine (`one-conv live serve`).")
+                raise click.ClickException("No relay is configured on this machine (`one-conv live serve`).")
             record = hub.request("GET", f"/v1/messages/{message_id}")
         except (hubclient.HubUnavailable, hubclient.HubRefused) as error:
             raise click.ClickException(str(error)) from None
@@ -167,34 +369,17 @@ def build_live_group(launcher: list[str]) -> click.Group:
             click.echo(json.dumps(record))
             return
         for row in record.get("recipients", []):
-            click.echo(f"{row['outcome']}: {row['to']}")
-
-    @live.command("web", context_settings=HELP, epilog="\b\nExamples:\n  one-conv live web            # then open http://127.0.0.1:8790")
-    @click.option("--port", type=click.IntRange(1024, 65535), default=8790, show_default=True,
-                  help="Port on 127.0.0.1.")
-    def web_command(port):
-        """Open a workspace to follow topics and direct messages, and send as a human.
-
-        It listens on 127.0.0.1 only and has no login, so anyone who can use this machine
-        can read it and send messages as You. Viewing topics never marks agents' messages read.
-        """
-        import os
-        import shutil
-        from pathlib import Path
-        script = Path(__file__).resolve().parents[2] / "scripts" / "live-web.py"
-        uv = shutil.which("uv")
-        if uv is None:
-            raise click.ClickException("`uv` is needed to run the viewer: https://docs.astral.sh/uv/")
-        os.execv(uv, [uv, "run", "--quiet", "--script", str(script), "--port", str(port)])
+            click.echo(held.held_label(row["to"]) if row["outcome"] == "held" else f"{row['outcome']}: {row['to']}")
 
     @live.command("whoami", context_settings=HELP, epilog=examples('one-conv live whoami'))
     def whoami_command():
         """Show which session this process is running inside, as other sessions see it."""
+        refuse_subagent()
         me = router.whoami()
         if me is None:
             click.echo("user (not inside an agent session)")
             return
-        name = team.name_for(me.address)
+        name = names.name_for(me.address)
         click.echo(f"{me.address}  @{name}" if name else me.address)
 
     def _session(as_address):
@@ -214,11 +399,12 @@ def build_live_group(launcher: list[str]) -> click.Group:
     def name_command(name, as_address, replace):
         """Choose the name other agents can use to reach you, e.g. `one-conv live name reviewer`.
 
-        Messages still route and reply by address, so renaming never breaks a reply.
+        Messages still route and reply by address, so renaming never breaks a reply. The
+        bridge publishes the name to the relay, so agents on other machines reach you as @name.
         """
         try:
-            chosen = team.set_name(name, _session(as_address).address, _live, replace)
-        except (team.TeamError, router.LiveError) as error:
+            chosen = names.set_name(name, _session(as_address).address, _live, replace)
+        except (names.NameRefused, router.LiveError) as error:
             raise click.ClickException(str(error)) from None
         click.echo(f"you are @{chosen}")
 
@@ -226,162 +412,28 @@ def build_live_group(launcher: list[str]) -> click.Group:
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     def names_command(as_json):
         """List agent names and the addresses they stand for."""
-        table = team.names()
+        table = names.names()
         if as_json:
             click.echo(json.dumps(table))
             return
         for name, address in sorted(table.items()):
             click.echo(f"@{name}  {address}")
 
-    def _print_request(request):
-        """The block summary a channel waits for: the instruction, then what it is written from."""
-        click.echo(f"\n{request['instruction']}")
-        for post in request.get("posts", []):
-            click.echo(f"  #{post['pos']} {post['from']}: {post['text']}")
-        if request.get("missing"):
-            click.echo(f"  ({request['missing']} post(s) no longer kept)")
-        for half in request.get("halves", []):
-            click.echo(f"  #{half['block']}  {half['text'] or '(not summarized yet)'}")
-
-    def _print_block(result):
-        for post in result.get("posts", []):
-            click.echo(f"#{post['pos']} [{time.strftime('%Y-%m-%d %H:%M', time.localtime(post['at']))}] "
-                       f"{post['from']}:\n{post['text']}\n")
-        for half in result.get("halves", []):
-            click.echo(f"#{half['block']}  {half['text'] or '(not summarized yet)'}")
-
-    def _print_catch_up(result):
-        if not result["messages"] and not result.get("summaries"):
-            click.echo(f"#{result['topic']}: nothing new")
-            return
-        click.echo(f"History of #{result['topic']}, already exchanged (not new requests):")
-        if result.get("summaries"):
-            click.echo(f"({result['omitted']} older post(s) stand behind these summaries; "
-                       f"`one-conv live topic {result['topic']} --open BLOCK` opens one)")
-            for block in result["summaries"]:
-                click.echo(f"#{block['block']}  {block['text'] or '(not summarized yet)'}")
-        elif result["omitted"]:
-            click.echo(f"({result['omitted']} older unseen message(s) not shown; --all shows the full history)")
-        for row in result["messages"]:
-            name = team.name_for(row["from"])
-            who = f"@{name} {row['from']}" if name else row["from"]
-            if row.get("to"):
-                who += f" → {row['to']} only"
-            pos = f"#{row['pos']} " if row.get("pos") is not None else ""
-            click.echo(f"\n{pos}[{time.strftime('%Y-%m-%d %H:%M', time.localtime(row['at']))}] {who}:\n{row['text']}")
-        if result.get("summarize"):
-            _print_request(result["summarize"])
-
-    @live.command("join", context_settings=HELP, epilog=examples('one-conv live join release-4-2', 'one-conv live join release-4-2 --as codex:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03'))
-    @click.argument("topic")
-    @click.option("--as", "as_address", help="Session that joins; defaults to the calling agent.")
-    @click.option("--work/--watch", "work", default=None,
-                  help="Make TOPIC this session's work channel, or only watch it. Default: work here if you work nowhere yet.")
-    def join_command(topic, as_address, work):
-        """Join TOPIC (creating it if needed) and catch up on what was exchanged there.
-
-        A session works in one channel and watches the others: posts in its work channel
-        wake it, posts in watched channels wait in its feed.
-        """
-        try:
-            me = _session(as_address)
-            joined = team.join(topic, me.address, work)
-            result = team.catch_up(joined, me.address)
-        except (team.TeamError, router.LiveError) as error:
-            raise click.ClickException(str(error)) from None
-        click.echo(f"joined #{joined} ({len(team.members(joined))} member(s))")
-        _print_catch_up(result)
-
-    @live.command("leave", context_settings=HELP, epilog=examples('one-conv live leave release-4-2'))
-    @click.argument("topic")
-    @click.option("--as", "as_address", help="Session that leaves; defaults to the calling agent.")
-    def leave_command(topic, as_address):
-        """Stop receiving messages sent to TOPIC."""
-        try:
-            left = team.leave(topic, _session(as_address).address)
-        except (team.TeamError, router.LiveError) as error:
-            raise click.ClickException(str(error)) from None
-        click.echo(f"left #{left}")
-
-    @live.command("topic", context_settings=HELP, epilog=examples('one-conv live topic release-4-2', 'one-conv live topic release-4-2 --all --peek',
-                                                                   'one-conv live topic release-4-2 --open 0-63'))
-    @click.argument("topic")
-    @click.option("--as", "as_address", help="Reader; defaults to the calling agent.")
-    @click.option("--all", "everything", is_flag=True, help="Show the whole kept history, not only unseen messages.")
-    @click.option("--peek", is_flag=True, help="Do not mark the shown messages as seen.")
-    @click.option("--open", "block", metavar="BLOCK", help="Open one summarized block (as catch-up prints it, like 0-63) "
-                                                           "into its halves, down to the posts.")
-    def topic_command(topic, as_address, everything, peek, block):
-        """Show what was exchanged on TOPIC that you have not seen yet.
-
-        Past the catch-up budget, older posts are shown as the one-line block summaries agents
-        wrote for them, the newest posts whole; --open descends into a block.
-        """
-        try:
-            if block is not None:
-                _print_block(team.open_block(topic, block))
-                return
-            me = router.whoami(as_address)
-            reader = me.address if me else "user"
-            result = team.catch_up(topic, reader, everything, peek)
-        except (team.TeamError, router.LiveError) as error:
-            raise click.ClickException(str(error)) from None
-        _print_catch_up(result)
-
-    @live.command("summarize", context_settings=HELP, epilog=examples(
-        'one-conv live summarize release-4-2',
-        'one-conv live summarize release-4-2 16-31 "Agreed to ship 4.2 without the migration; @builder owns the rollback plan"'))
-    @click.argument("topic")
-    @click.argument("block", required=False)
-    @click.argument("text", required=False)
-    @click.option("--as", "as_address", help="Session writing the summary; defaults to the calling agent.")
-    def summarize_command(topic, block, text, as_address):
-        """Record a one-line summary of BLOCK, a range of TOPIC's posts, or show which block waits for one.
-
-        Blocks are 16, 32, 64... posts aligned on their size; a block of 16 is summarized from the
-        posts, a larger one from its two halves' summaries. The first summary recorded for a block
-        stays. Catch-up shows these lines in place of the posts they stand for.
-        """
-        if (block is None) != (text is None):
-            raise click.UsageError("Give BLOCK and TEXT together, or neither to see what waits.")
-        try:
-            if block is None:
-                request = team.pending_request(topic)
-                click.echo(f"#{team._check('topic', topic)}: nothing to summarize" if request is None
-                           else f"#{request['topic']} waits for a summary of {request['block']}")
-            else:
-                result = team.summarize(topic, block, text, _me(as_address))
-                click.echo(f"#{result['topic']} {result['block']}: " + (
-                    "summary recorded" if result.get("settled") else f"already summarized as: {result.get('existing')}"))
-                request = result.get("pending")
-        except (team.TeamError, router.LiveError) as error:
-            raise click.ClickException(str(error)) from None
-        if request:
-            _print_request(request)
-
-    @live.command("topics", context_settings=HELP, epilog=examples('one-conv live topics', 'one-conv live topics --json'))
-    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def topics_command(as_json):
-        """List topics with their members and last activity."""
-        rows = team.topics()
-        if as_json:
-            click.echo(json.dumps(rows))
-            return
-        if not rows:
-            click.echo("No topics yet. `one-conv live join NAME` starts one.")
-        for row in rows:
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["last"])) if row["last"] else "-"
-            members = ", ".join(f"@{team.name_for(m)}" if team.name_for(m) else m for m in row["members"])
-            click.echo(f"#{row['topic']}  {when}  {row['messages']} msg  {members}")
-
     @live.command("install", context_settings=HELP, epilog=examples('one-conv live install', 'one-conv live install --yes', 'one-conv live install --harness omp --yes'))
     @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")
     @click.option("--yes", is_flag=True, help="Apply the missing steps. Without it, only lists them.")
     def install_command(harness, yes):
-        """Register the MCP server, omp extension and Cursor hook that live relaying needs."""
+        """Register the MCP server, omp extension, Cursor hook and agy hooks that live relaying needs.
+
+        These reach sessions on this machine. Reaching other machines also needs the bridge:
+        `live join` with an invite from a connected machine, or `live serve --hub ...`.
+        """
+        from . import bridge
         steps = [step for step in installer.plan(launcher) if harness in (None, step.harness)]
         for step in steps:
-            if step.done():
+            if not step.available():
+                click.echo(f"  skipped  [{step.harness}] {step.cli} is not installed")
+            elif step.done():
                 click.echo(f"  ok       [{step.harness}] {step.summary}")
             elif yes:
                 step.apply()
@@ -390,6 +442,379 @@ def build_live_group(launcher: list[str]) -> click.Group:
                 click.echo(f"  missing  [{step.harness}] {step.summary}")
         if not yes:
             click.echo("Re-run with --yes to apply the missing steps. Running sessions pick them up on restart.")
+        if not bridge.settings().get("hub"):
+            click.echo("No relay yet: to reach other machines, run the `one-conv live join ...` command that"
+                       " `one-conv live invite NODE` prints on a connected machine.")
+
+    @live.command("spawn", context_settings={**HELP, "ignore_unknown_options": True},
+                  epilog=examples("one-conv live spawn codex --cwd ../review --brief-file brief.md --yes",
+                                  "one-conv live spawn cursor --cwd ../review --brief 'review PR 632' --yes --json",
+                                  "one-conv live spawn claude --mode auto --brief-file brief.md --yes",
+                                  "one-conv live spawn claude --brief-file - --yes -- --model opus < brief.md"))
+    @click.argument("harness", type=click.Choice(spawn.SPAWNABLE))
+    @click.argument("harness_args", nargs=-1, type=click.UNPROCESSED)
+    @click.option("--cwd", default=".", type=click.Path(exists=True, file_okay=False, resolve_path=True),
+                  help="Folder the agent works in. Default: the current one.")
+    @click.option("--brief", help="The agent's first prompt.")
+    @click.option("--brief-file", type=click.File("r"), help="Read the first prompt from a file, or - for stdin.")
+    @click.option("--mode", type=click.Choice(spawn.MODES), default="ask", show_default=True,
+                  help="Shell and edit approvals: ask (your harness settings), auto (the harness's reviewed "
+                       "auto mode), yolo (no prompts).")
+    @click.option("--session", "tmux_session", help="tmux session name. Default: <harness>-<folder>.")
+    @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for the agent to register.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    @click.option("--yes", is_flag=True, help="Start it. Without it, only prints the command.")
+    def spawn_command(harness, harness_args, cwd, brief, brief_file, mode, tmux_session, timeout, as_json, yes):
+        """Start an agent in a detached tmux session and return its live address.
+
+        The brief is its first prompt, headed by your address so it reports back with
+        `send_message`. The one-conv tools are pre-approved; its shell and edit prompts
+        follow --mode. Arguments after `--` go to the harness unchanged.
+        Exits non-zero, showing the agent's screen, when it does not register in time,
+        for example while it waits on a prompt: answer it with `tmux attach -t <session>`.
+        """
+        text = brief if brief is not None else (brief_file.read() if brief_file else "")
+        if not text.strip():
+            raise click.UsageError("Give the agent a brief with --brief or --brief-file: it starts working on it.")
+        refuse_subagent()
+        sender = router.whoami()
+        text = spawn.with_reply_path(text, sender)
+        try:
+            command = spawn.launch(harness, text, cwd, list(harness_args), mode)
+        except ValueError as error:
+            raise click.UsageError(str(error)) from None
+        name = tmux_session or spawn.tmux_name(harness, cwd, spawn.tmux_taken)
+        if not yes:
+            click.echo(f"would start in tmux session {name} ({cwd}):\n  {shlex.join(command.argv)}")
+            click.echo("Re-run with --yes to start it.")
+            return
+        adapter = router.ADAPTERS[harness]
+        before = {session.id for session in adapter.list_sessions()}
+        try:
+            spawn.start(name, cwd, command)
+        except (RuntimeError, OSError) as error:
+            raise click.ClickException(str(error)) from None
+        # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
+        row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time(), sorted(before))
+        spawn.record(row)
+        session = spawn.wait_for(adapter.list_sessions, before, cwd, timeout, lambda: spawn.tmux_taken(name),
+                                 on_poll=spawn.prompt_answerer(name, harness))
+        if session is None:
+            state = "is still running" if spawn.tmux_taken(name) else "exited"
+            raise click.ClickException(
+                f"{harness} {state} but did not register within {timeout:g}s. Its screen:\n{spawn.screen(name)}\n"
+                f"Attach with: tmux attach -t {name}, or stop it: one-conv live stop {name} --yes")
+        row.address = session.address
+        spawn.record(row)
+        if as_json:
+            click.echo(json.dumps({**session.to_json(), "tmux": name}))
+            return
+        click.echo(f"started {session.address} in tmux session {name} (attach: tmux attach -t {name}, "
+                   f"stop: one-conv live stop {session.address} --yes)")
+
+    @live.command("stop", context_settings=HELP,
+                  epilog=examples("one-conv live stop", "one-conv live stop codex:019a0c5e --yes",
+                                  "one-conv live stop @reviewer --yes", "one-conv live stop codex-review --yes",
+                                  "one-conv live stop --all --yes"))
+    @click.argument("targets", nargs=-1)
+    @click.option("--all", "stop_all", is_flag=True, help="Every agent `live spawn` started on this machine.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    @click.option("--yes", is_flag=True, help="Stop them. Without it, only lists what would stop.")
+    def stop_command(targets, stop_all, as_json, yes):
+        """End agents started with `live spawn`, by address, @name, id prefix or tmux session.
+
+        Kills the agent's tmux session; its conversation stays readable with `one-conv local`.
+        Without a target, lists the spawned agents. Sessions `live spawn` did not start
+        are refused: stop those yourself.
+        """
+        registry = spawn.load_registry()
+        spawn.claim_addresses(registry, router.list_all)
+        if not targets and not stop_all:
+            rows = [{**vars(row), "running": spawn.tmux_taken(row.tmux)} for row in registry.values()]
+            if as_json:
+                click.echo(json.dumps(rows))
+                return
+            if not rows:
+                click.echo("No agent started with `live spawn` on this machine.")
+            for row in rows:
+                state = "running" if row["running"] else "ended"
+                click.echo(f"  {row['tmux']:<28} {row['address'] or '(never registered)':<52} {state}  {row['cwd']}")
+            return
+        chosen: dict[str, spawn.Spawned] = dict(registry) if stop_all else {}
+        for target in targets:
+            try:
+                resolved = router.resolve(target).address
+            except router.LiveError:
+                resolved = None
+            matches = spawn.find(target, registry, resolved)
+            if not matches:
+                raise click.ClickException(f"{target} was not started by `live spawn` on this machine: stop it yourself. "
+                                           "Run `one-conv live stop` to list the agents it can stop.")
+            if len(matches) > 1:
+                listing = "\n".join(f"  {row.tmux}  {row.address}" for row in matches)
+                raise click.ClickException(f"{target!r} matches several spawned agents:\n{listing}")
+            chosen[matches[0].tmux] = matches[0]
+        if not yes:
+            for row in chosen.values():
+                click.echo(f"would stop {row.address or '(never registered)'} (tmux session {row.tmux})")
+            click.echo("Re-run with --yes to stop them.")
+            return
+        results = []
+        for row in chosen.values():
+            try:
+                was_running = spawn.stop(row)
+            except RuntimeError as error:
+                raise click.ClickException(str(error)) from None
+            results.append({**vars(row), "was_running": was_running})
+            if not as_json:
+                click.echo(f"{'stopped' if was_running else 'already ended'} {row.address or row.tmux} (tmux session {row.tmux})")
+        if as_json:
+            click.echo(json.dumps(results))
+
+    @live.group("box", context_settings=HELP,
+                epilog=examples("one-conv live box add cloud-box --scaleway 0123abcd-... --zone fr-par-1 --yes",
+                                "one-conv live box ls",
+                                "one-conv live box ssh cloud-box -- wa login",
+                                "one-conv live box start cloud-box --yes",
+                                "one-conv live box stop cloud-box --yes",
+                                "one-conv live box rm box-test --delete-vm --yes"))
+    def box_group():
+        """Cloud VMs on the relay that this machine powers on for a teleport and off when idle.
+
+        Join the VM as a node first (`live invite` here, `live join --accept-teleport` there), then
+        register it with `live box add`. `live teleport` to a box that is off powers it on; this
+        machine's bridge powers it off after 30 min with no busy session on it and nobody logged in
+        to it over ssh (ONE_CONV_BOX_IDLE_MINUTES; 0 never). Its disk stays, so what is installed there stays.
+        Uses the provider's CLI logged in here (Scaleway: scw).
+        """
+
+    @box_group.command("add", context_settings=HELP)
+    @click.argument("node")
+    @click.option("--scaleway", "server", required=True, help="The Scaleway instance id of NODE's VM.")
+    @click.option("--zone", default="fr-par-1", show_default=True, help="The instance's zone.")
+    @click.option("--user", default="", help="The box account the bridge checks for ssh logins (default: this machine's user name).")
+    @click.option("--yes", is_flag=True, help="Register. Without it, only says what would be registered.")
+    def box_add(node, server, zone, user, yes):
+        """Register NODE's VM so teleports power it on and the bridge powers it off when idle."""
+        from . import box
+        if not yes:
+            click.echo(f"DRY-RUN: would register box {node} (scaleway {server} in {zone}). Re-run with --yes.")
+            return
+        boxes = box.load()
+        boxes[node] = box.Box(node=node, provider="scaleway", server=server, zone=zone, user=user)
+        try:
+            current = box.state(boxes[node])
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+        box.save(boxes)
+        click.echo(f"registered box {node} (scaleway {server} in {zone}, {current}) in {box.registry_path()}")
+
+    @box_group.command("ls", context_settings=HELP)
+    @click.option("--json", "as_json", is_flag=True, help="Emit [{node, provider, server, zone, state}] as JSON.")
+    def box_ls(as_json):
+        """List registered boxes and whether their VM runs."""
+        from . import box
+        rows = []
+        for item in box.load().values():
+            try:
+                current = box.state(item)
+            except box.BoxError as error:
+                current = f"unknown ({error})"
+            rows.append({**box.asdict(item), "state": current})
+        if as_json:
+            click.echo(json.dumps(rows))
+            return
+        if not rows:
+            click.echo("No boxes. Register one with `one-conv live box add NODE --scaleway ID`.")
+        for row in rows:
+            click.echo(f"{row['node']:<16} {row['state']:<10} {row['provider']} {row['server']} {row['zone']}")
+
+    @box_group.command("start", context_settings=HELP)
+    @click.argument("node")
+    @click.option("--yes", is_flag=True, help="Power on. Without it, only says what would happen.")
+    def box_start(node, yes):
+        """Power NODE's VM on and wait until it runs; its bridge reconnects a minute later."""
+        from . import box
+        item = box.load().get(node)
+        if item is None:
+            raise click.ClickException(f"{node} is not a registered box (`one-conv live box ls`)")
+        if not yes:
+            click.echo(f"DRY-RUN: would power on {node} (compute is billed while it runs). Re-run with --yes.")
+            return
+        try:
+            click.echo(f"powered on {node}" if box.start(item) else f"{node} already runs")
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+
+    @box_group.command("ssh", context_settings=HELP,
+                       epilog=examples("one-conv live box ssh cloud-box", "one-conv live box ssh cloud-box -- wa login"))
+    @click.argument("node")
+    @click.argument("command", nargs=-1, type=click.UNPROCESSED)
+    def box_ssh(node, command):
+        """Open a terminal on NODE's VM, powering it on first when it is off.
+
+        Runs `ssh -t` as the box's user, with COMMAND (after `--`) when given. The bridge keeps
+        the box on while someone is logged in to it.
+        """
+        from . import box
+        item = box.load().get(node)
+        if item is None:
+            raise click.ClickException(f"{node} is not a registered box (`one-conv live box ls`)")
+        try:
+            if box.state(item) != box.RUNNING:
+                click.echo(f"powering on {node}...", err=True)
+                box.start(item)
+            host = box.address(item)
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+        if not host:
+            raise click.ClickException(f"{node} has no public IP")
+        if not box.wait_ssh(host):
+            raise click.ClickException(f"{node} ({host}) did not accept ssh within {box.SSH_WAIT_SECONDS:g}s")
+        argv = box.ssh_command(item, host, command)
+        os.execvp(argv[0], argv)
+
+    @box_group.command("stop", context_settings=HELP)
+    @click.argument("node")
+    @click.option("--yes", is_flag=True, help="Power off. Without it, only says what would happen.")
+    def box_stop(node, yes):
+        """Power NODE's VM off now; its disk stays. Sessions running there end."""
+        from . import box
+        item = box.load().get(node)
+        if item is None:
+            raise click.ClickException(f"{node} is not a registered box (`one-conv live box ls`)")
+        if not yes:
+            click.echo(f"DRY-RUN: would power off {node}; sessions running there end. Re-run with --yes.")
+            return
+        try:
+            click.echo(f"powered off {node}" if box.stop(item) else f"{node} was not running")
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+
+    @box_group.command("rm", context_settings=HELP,
+                       epilog=examples("one-conv live box rm box-test --yes",
+                                       "one-conv live box rm box-test --delete-vm --yes"))
+    @click.argument("node")
+    @click.option("--delete-vm", is_flag=True,
+                  help="Also delete the VM with its IPs and disks, which stop all its billing. Cannot be undone.")
+    @click.option("--yes", is_flag=True, help="Remove. Without it, only says what would happen.")
+    def box_rm(node, delete_vm, yes):
+        """Unregister NODE so teleports and the bridge leave its VM alone; with --delete-vm, delete the VM too.
+
+        Without --delete-vm the VM keeps running or stays off as it is, and an off VM still bills its
+        disk and IPs.
+        """
+        from . import box
+        boxes = box.load()
+        item = boxes.get(node)
+        if item is None:
+            raise click.ClickException(f"{node} is not a registered box (`one-conv live box ls`)")
+        what = f"delete {node}'s VM {item.server} with its IPs and disks, and unregister it" if delete_vm \
+            else f"unregister {node}; its VM {item.server} is left as it is"
+        if not yes:
+            click.echo(f"DRY-RUN: would {what}. Re-run with --yes.")
+            return
+        if delete_vm:
+            try:
+                box.delete(item)
+            except box.BoxError as error:
+                raise click.ClickException(str(error)) from None
+        del boxes[node]
+        box.save(boxes)
+        click.echo(f"deleted {node}'s VM and unregistered it" if delete_vm else f"unregistered {node}; its VM is left as it is")
+
+    @live.command("teleport", context_settings=HELP,
+                  epilog=examples("one-conv live teleport studio --check",
+                                  "one-conv live teleport studio --yes",
+                                  "one-conv live teleport studio --yes --json",
+                                  "one-conv live teleport ci-runner --cwd '~/code/app' --mode auto --yes"))
+    @click.argument("node")
+    @click.option("--cwd", help="Folder on NODE to work in, instead of the clone found there by its remote URL.")
+    @click.option("--mode", type=click.Choice(spawn.MODES),
+                  help="Approvals on NODE. Default: the session's own mode when its transcript says, else ask.")
+    @click.option("--check", is_flag=True, help="Only show what NODE has and lacks; move nothing.")
+    @click.option("--force", is_flag=True, help="Use a --cwd on NODE whose checkout has another remote than this one's.")
+    @click.option("--from", "sender_address", help="The session to move; detected from the calling agent by default.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON.")
+    @click.option("--yes", is_flag=True, help="Move the session. Without it, only checks.")
+    def teleport_command(node, cwd, mode, check, force, sender_address, as_json, yes):
+        """Move the calling agent session to machine NODE on the relay, where it continues its task.
+
+        Takes an inventory of what the session uses (harness and model, git checkout, CLIs,
+        MCP servers, skills, dotfiles it read under ~), asks NODE's bridge which of those it has,
+        and prints ok / missing / unknown for each, plus a provisioning brief for what NODE lacks:
+        why the session needs it, how this machine installed it, MCP config with secrets blanked,
+        how to log in. Gaps never refuse: the brief ships with the move and is the continuation's
+        step 0. Uncommitted files and unpushed commits travel as a `wip(teleport)` snapshot pushed
+        to teleport/<id>, made without touching this checkout; likely secret files stay behind.
+        With --yes it syncs this session to the archive and NODE starts the same harness in tmux at
+        that commit (a new worktree when needed), briefed with this conversation. Its first act is a
+        message back here confirming; this session must then stop working. Only a missing tmux or a
+        harness NODE cannot install refuses. NODE must opt in: `one-conv live serve --accept-teleport`.
+        """
+        from . import inventory as inventories, teleport
+        if transcript is None:
+            raise click.ClickException("teleport needs the history readers of the one-conv CLI")
+        try:
+            sender = router.whoami(sender_address)
+        except router.LiveError as error:
+            raise click.UsageError(str(error)) from None
+        if sender is None or sender.id.startswith("?"):
+            raise click.UsageError("Run this from inside the agent session to move, or pass --from ADDRESS.")
+        try:
+            read = transcript(sender.address)
+        except click.ClickException as error:
+            raise click.ClickException(f"cannot read {sender.address}'s transcript: {error.message}") from None
+        found = inventories.build(sender.harness, sender.cwd or read.get("cwd") or "", read.get("blocks") or [],
+                                  read.get("path"))
+        from . import box
+        attempts = 1
+        if node in box.load():
+            try:
+                if box.start(box.load()[node]):
+                    click.echo(f"powered on box {node}; waiting for its bridge", err=True)
+                    attempts = BOX_PROBE_ATTEMPTS
+            except box.BoxError as error:
+                raise click.ClickException(f"cannot power on box {node}: {error}") from None
+        try:
+            report = teleport.run(node, sender, read, found, cwd=cwd, mode=mode, check_only=check or not yes,
+                                  force=force, probe_attempts=attempts)
+        except (teleport.TeleportError, hubclient.HubRefused) as error:
+            if as_json:
+                click.echo(json.dumps({"status": "failed", "error": str(error),
+                                       **({"screen": error.screen} if getattr(error, "screen", "") else {})}))
+                sys.exit(1)
+            screen = getattr(error, "screen", "")
+            raise click.ClickException(f"{error}" + (f"\nIts screen on {node}:\n{screen}" if screen else "")) from None
+        if as_json:
+            click.echo(json.dumps(report))
+            if report["status"] == "refused":
+                sys.exit(1)
+            return
+        click.echo(f"{report['origin']} -> {node}" + (f" ({report['dir']})" if report.get("dir") else ""))
+        for line in teleport.table(report["rows"]):
+            click.echo(line)
+        planned = report.get("snapshot")
+        if planned:
+            verb = "would snapshot" if planned.get("planned") else "snapshotted"
+            click.echo(f"{verb} {planned['files']} uncommitted files and {planned['unpushed']} unpushed commits"
+                       + (f" to {planned['branch']}" if planned.get("branch") else "")
+                       + (f"; left behind: {', '.join(e['path'] for e in planned['skipped'])}" if planned["skipped"] else ""))
+        if report.get("brief") and report["status"] != "teleported":
+            click.echo(f"\nProvisioning brief ({report['brief_path']}):\n\n{report['brief']}")
+        if report["status"] == "refused":
+            raise click.ClickException("not teleporting:\n" + "\n".join(f"  - {reason}" for reason in report["blockers"]))
+        if report["status"] == "checked":
+            click.echo("Nothing blocks this teleport" + (": the brief above ships with it." if report.get("brief") else ".")
+                       + ("" if check else " Re-run with --yes to move the session."))
+            return
+        click.echo(f"teleported: {report['address']} in {report['dir']} at {report['branch']}@{report['sha'][:12]}"
+                   if report.get("sha") else f"teleported: {report['address']} in {report['dir']}")
+        if report.get("brief_path"):
+            click.echo(f"provisioning brief, step 0 on {node}: {report['brief_path']}")
+        if report.get("name_error"):
+            click.echo(f"warning: the name did not move: {report['name_error']}", err=True)
+        click.echo(report["next"])
 
     @live.command("cursor-hook", hidden=True, epilog=examples('one-conv live cursor-hook < hook-payload.json'))
     def cursor_hook_command():
@@ -400,23 +825,35 @@ def build_live_group(launcher: list[str]) -> click.Group:
             payload = {}
         click.echo(json.dumps(cursor.run_stop_hook(payload)))
 
-    @live.command("ask-hook", hidden=True, epilog=examples('one-conv live ask-hook < hook-payload.json'))
-    def ask_hook_command():
-        """Claude Code PreToolUse hook for AskUserQuestion: reads the hook payload on stdin."""
-        from . import ask
+    @live.command("agy", context_settings={**HELP, "ignore_unknown_options": True, "allow_extra_args": True},
+                  epilog=examples('one-conv live agy', 'one-conv live agy -- --model gemini-3.8-flash-high',
+                                  'one-conv live agy -- --conversation 0a9e7c1d-0000-4000-8000-000000000001'))
+    @click.argument("agy_args", nargs=-1, type=click.UNPROCESSED)
+    def agy_command(agy_args):
+        """Start agy so messages reach it at once, even while it waits for you.
+
+        Arguments after `--` go to agy unchanged. An agy started any other way receives
+        messages through its hooks, before its next model call or when a turn ends.
+        """
+        argv, env = agy.launch_command(list(agy_args))
+        try:
+            os.execvpe(argv[0], argv, env)
+        except FileNotFoundError:
+            raise click.ClickException("agy is not on PATH; install the Antigravity CLI first.") from None
+
+    @live.command("agy-hook", hidden=True, epilog=examples('one-conv live agy-hook < hook-payload.json'))
+    def agy_hook_command():
+        """agy hook entry point for tests and debugging; installed hooks run agy_hook.py directly."""
         try:
             payload = json.loads(sys.stdin.read() or "{}")
         except ValueError:
             payload = {}
-        click.echo(json.dumps(ask.run_hook(payload)))
+        click.echo(json.dumps(agy.run_hook(payload if isinstance(payload, dict) else {}, os.getppid(),
+                                           os.environ.get(agy.TOKEN_ENV))))
 
-    from ..control.cli import build_control_group
     from .bridge_cli import add_bridge_commands
-    from .routine_cli import add_routine_commands
-    from .spawn_cli import add_spawn_commands
-    add_bridge_commands(live)
-    add_spawn_commands(live)
-    add_routine_commands(live)
-    live.add_command(build_control_group())
+    add_bridge_commands(live, launcher)
+    from .share_cli import add_share_command
+    add_share_command(live)
 
     return live

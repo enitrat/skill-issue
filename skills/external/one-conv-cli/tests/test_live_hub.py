@@ -19,7 +19,7 @@
 # [tool.uv]
 # exclude-newer = "2026-10-27T00:00:00Z"
 # ///
-"""The live hub over real HTTP: node tokens, publishing, routing, dedup, topics and outcomes."""
+"""The live relay over real HTTP: node tokens, publishing, routing, dedup and outcomes."""
 
 import http.client
 import json
@@ -36,7 +36,8 @@ import pytest
 uvicorn = pytest.importorskip("uvicorn")
 pytest.importorskip("starlette")
 
-from one_conv.live.hub import MAX_BODY, Hub, HubError, application
+from one_conv.live.hub import MAX_BODY, Hub, application
+from relay_worker import BACKENDS, local_database
 
 
 def serve(app):
@@ -55,8 +56,13 @@ def serve(app):
     return f"http://127.0.0.1:{sock.getsockname()[1]}", stop
 
 
-@pytest.fixture
-def hub(tmp_path):
+@pytest.fixture(params=BACKENDS)
+def hub(request, tmp_path):
+    """(relay state, URL): the Python relay, or the Worker relay when ONE_CONV_TEST_RELAY_WORKER=1."""
+    if request.param == "worker":
+        state = request.getfixturevalue("relay_worker").hub()
+        yield state, state.url
+        return
     state = Hub(str(tmp_path / "hub.db"))
     url, stop = serve(application(state))
     yield state, url
@@ -125,24 +131,6 @@ def test_an_address_listed_twice_is_refused(two_nodes):
     assert call(url, "/v1/sessions", mac, "PUT", {"sessions": sessions})[0] == 400
 
 
-def test_a_published_git_identity_is_kept(tmp_path):
-    hub = Hub(str(tmp_path / "hub.db"))
-    hub.publish("mac", [], spawn="claude", priority=10, git_user={"name": "Ada", "email": "ada@example.test"})
-    assert hub.git_identity(exclude="box") == {"name": "Ada", "email": "ada@example.test"}
-
-
-def test_a_publication_without_identity_keeps_the_last_one(tmp_path):
-    hub = Hub(str(tmp_path / "hub.db"))
-    hub.publish("mac", [], git_user={"name": "Ada", "email": "ada@example.test"})
-    hub.publish("mac", [])
-    assert hub.git_identity(exclude="box") == {"name": "Ada", "email": "ada@example.test"}
-
-
-def test_a_bad_git_identity_is_refused(two_nodes):
-    _, url, mac, _ = two_nodes
-    assert call(url, "/v1/sessions", mac, "PUT", {"sessions": [], "git_user": {"name": "Ada"}})[0] == 400
-
-
 def test_the_directory_carries_a_published_product(two_nodes):
     _, url, mac, _ = two_nodes
     call(url, "/v1/sessions", mac, "PUT", {"sessions": [{"address": "cursor:k1", "product": "cursor-cli"}]})
@@ -162,13 +150,25 @@ def test_an_unknown_product_is_refused(two_nodes):
     assert call(url, "/v1/sessions", mac, "PUT", {"sessions": sessions})[0] == 400
 
 
-def test_a_hub_from_before_products_gains_the_column(tmp_path):
-    path = tmp_path / "old.db"
+@pytest.fixture
+def database_with_other_tables(tmp_path):
+    """A relay database that also holds tables and columns this relay never reads."""
+    path = tmp_path / "shared.db"
     with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE sessions (node TEXT NOT NULL, address TEXT NOT NULL, name TEXT, title TEXT, cwd TEXT,"
-                   " status TEXT, updated REAL NOT NULL, PRIMARY KEY (node, address))")
-        db.execute("INSERT INTO sessions VALUES ('mac', 'claude:aaa', NULL, '', '', '', 1.0)")
-    assert Hub(str(path)).directory()[0]["product"] == ""
+        db.execute("CREATE TABLE members (topic TEXT NOT NULL, node TEXT NOT NULL, address TEXT NOT NULL)")
+        db.execute("CREATE TABLE posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, from_node TEXT NOT NULL, id TEXT NOT NULL,"
+                   " digest TEXT NOT NULL, target TEXT NOT NULL, sender TEXT NOT NULL, topic TEXT, reply TEXT NOT NULL,"
+                   " mode TEXT NOT NULL DEFAULT 'push', text TEXT NOT NULL, created REAL NOT NULL, kind TEXT,"
+                   " attachments TEXT, UNIQUE (from_node, id))")
+    return path
+
+
+def test_a_database_with_other_tables_still_relays(database_with_other_tables):
+    hub = Hub(str(database_with_other_tables))
+    hub.publish("mac", [{"address": "claude:aaa"}])
+    hub.publish("box", [{"address": "claude:bbb"}])
+    hub.send("mac", message("box/claude:bbb", text="still routed"))
+    assert [m["text"] for m in hub.inbox("box", 0)] == ["still routed"]
 
 
 def test_two_unnamed_sessions_publish(two_nodes):
@@ -184,7 +184,7 @@ def test_a_publishing_node_is_listed_online(two_nodes):
 
 def test_a_node_that_stopped_renewing_is_listed_offline(two_nodes):
     state, url, mac, _ = two_nodes
-    with sqlite3.connect(state.path) as db:
+    with sqlite3.connect(local_database(state)) as db:
         db.execute("UPDATE nodes SET seen = 0 WHERE node = 'box'")
     rows = call(url, "/v1/sessions", mac)[1]["sessions"]
     assert {s["node"]: s["online"] for s in rows} == {"box": False, "mac": True}
@@ -192,7 +192,7 @@ def test_a_node_that_stopped_renewing_is_listed_offline(two_nodes):
 
 def test_inbox_polling_cannot_keep_an_old_session_publication_online(two_nodes):
     state, url, mac, box = two_nodes
-    with sqlite3.connect(state.path) as db:
+    with sqlite3.connect(local_database(state)) as db:
         db.execute("UPDATE sessions SET updated = 0 WHERE node = 'box'")
     call(url, "/v1/inbox?wait=0", box)
     rows = call(url, "/v1/sessions", mac)[1]["sessions"]
@@ -201,50 +201,11 @@ def test_inbox_polling_cannot_keep_an_old_session_publication_online(two_nodes):
 
 def test_directory_keeps_session_publication_time_separate_from_bridge_polling(two_nodes):
     state, url, mac, box = two_nodes
-    with sqlite3.connect(state.path) as db:
+    with sqlite3.connect(local_database(state)) as db:
         db.execute("UPDATE sessions SET updated = 123 WHERE node = 'box'")
     call(url, "/v1/inbox?wait=0", box)
     rows = call(url, "/v1/sessions", mac)[1]["sessions"]
     assert next(row for row in rows if row["node"] == "box")["published_at"] == 123
-
-
-@pytest.fixture(params=["nodes", "sessions"])
-def stale_recipient(two_nodes, request):
-    state, *_ = two_nodes
-    column = "seen" if request.param == "nodes" else "updated"
-    with sqlite3.connect(state.path) as db:
-        db.execute(f"UPDATE {request.param} SET {column} = 0 WHERE node = 'box'")
-    return two_nodes
-
-
-def test_human_online_gate_refuses_a_stale_recipient(stale_recipient):
-    state, *_ = stale_recipient
-    with pytest.raises(HubError, match="Recipient is offline"):
-        state.send("mac", message("box/claude:bbb"), require_online=True)
-
-
-def test_machine_queueing_remains_available_for_a_stale_recipient(stale_recipient):
-    state, *_ = stale_recipient
-    assert len(state.send("mac", message("box/claude:bbb"))["recipients"]) == 1
-
-
-def test_online_gate_keeps_the_original_receipt_after_the_recipient_disconnects(two_nodes):
-    state, *_ = two_nodes
-    sent = message("box/claude:bbb")
-    state.send("mac", sent, require_online=True)
-    with sqlite3.connect(state.path) as db:
-        db.execute("UPDATE sessions SET updated = 0 WHERE node = 'box'")
-    assert state.send("mac", sent, require_online=True)["duplicate"] is True
-
-
-def test_online_gate_does_not_accept_a_changed_retry_after_disconnect(two_nodes):
-    state, *_ = two_nodes
-    sent = message("box/claude:bbb")
-    state.send("mac", sent, require_online=True)
-    with sqlite3.connect(state.path) as db:
-        db.execute("UPDATE sessions SET updated = 0 WHERE node = 'box'")
-    with pytest.raises(HubError, match="different message"):
-        state.send("mac", {**sent, "text": "Different request"}, require_online=True)
 
 
 def test_a_name_used_on_another_node_is_refused(two_nodes):
@@ -386,97 +347,6 @@ def test_a_long_poll_returns_a_message_sent_while_waiting(two_nodes):
     assert len(call(url, "/v1/inbox?wait=5", box)[1]["messages"]) == 1
 
 
-@pytest.fixture
-def topic(two_nodes):
-    """#release with mac's lead and box's worker as members."""
-    state, url, mac, box = two_nodes
-    call(url, "/v1/topics/release/members/claude:aaa", mac, "PUT")
-    call(url, "/v1/topics/release/members/claude:bbb", box, "PUT")
-    return state, url, mac, box
-
-
-def test_a_topic_post_reaches_the_other_members(topic):
-    _, url, mac, box = topic
-    call(url, "/v1/messages", mac, "POST", message("#release", text="tag it"))
-    assert [m["topic"] for m in call(url, "/v1/inbox?wait=0", box)[1]["messages"]] == ["release"]
-
-
-def test_a_topic_post_reaches_every_member_under_one_id(topic):
-    state, url, mac, box = topic
-    third = state.add_token("third")
-    call(url, "/v1/sessions", third, "PUT", {"sessions": [{"address": "codex:ccc"}]})
-    call(url, "/v1/topics/release/members/codex:ccc", third, "PUT")
-    call(url, "/v1/messages", mac, "POST", message("#release"))
-    inboxes = [call(url, "/v1/inbox?wait=0", token)[1]["messages"] for token in (box, third)]
-    assert [len(messages) for messages in inboxes] == [1, 1]
-
-
-def test_a_topic_post_with_no_one_else_there_is_kept_for_later_members(two_nodes):
-    _, url, mac, box = two_nodes
-    call(url, "/v1/topics/release/members/claude:bbb", box, "PUT")
-    call(url, "/v1/messages", box, "POST", message("#release", sender="claude:bbb", text="early"))
-    call(url, "/v1/topics/release/members/claude:aaa", mac, "PUT")
-    assert [m["text"] for m in call(url, "/v1/topics/release/messages", mac)[1]["messages"]] == ["early"]
-
-
-def test_a_topic_post_skips_its_sender(topic):
-    _, url, mac, _ = topic
-    call(url, "/v1/messages", mac, "POST", message("#release"))
-    assert call(url, "/v1/inbox?wait=0", mac)[1]["messages"] == []
-
-
-def test_a_node_cannot_add_another_nodes_session_to_a_topic(topic):
-    _, url, mac, _ = topic
-    assert call(url, "/v1/topics/release/members/claude:bbb", mac, "PUT")[0] == 403
-
-
-def test_topics_list_their_members(topic):
-    _, url, mac, _ = topic
-    assert call(url, "/v1/topics", mac)[1]["topics"][0]["members"] == ["mac/claude:aaa", "box/claude:bbb"]
-
-
-def test_topic_history_holds_only_that_topic(topic):
-    _, url, mac, box = topic
-    call(url, "/v1/topics/other/members/claude:bbb", box, "PUT")
-    call(url, "/v1/messages", mac, "POST", message("#release", text="in release"))
-    call(url, "/v1/messages", mac, "POST", message("#other", text="in other"))
-    assert [m["text"] for m in call(url, "/v1/topics/release/messages", box)[1]["messages"]] == ["in release"]
-
-
-def test_topic_history_lists_a_post_once_for_all_its_recipients(topic):
-    state, url, mac, box = topic
-    third = state.add_token("third")
-    call(url, "/v1/sessions", third, "PUT", {"sessions": [{"address": "codex:ccc"}]})
-    call(url, "/v1/topics/release/members/codex:ccc", third, "PUT")
-    call(url, "/v1/messages", mac, "POST", message("#release"))
-    assert len(call(url, "/v1/topics/release/messages", box)[1]["messages"]) == 1
-
-
-def test_topic_history_after_a_cursor_returns_the_later_ones(topic):
-    _, url, mac, box = topic
-    call(url, "/v1/messages", mac, "POST", message("#release", text="first"))
-    call(url, "/v1/messages", mac, "POST", message("#release", text="second"))
-    cursor = call(url, "/v1/topics/release/messages?limit=1", box)[1]["messages"][0]["cursor"]
-    page = call(url, f"/v1/topics/release/messages?after={cursor}", box)[1]["messages"]
-    assert [m["text"] for m in page] == ["second"]
-
-
-def test_topic_history_pages_through_two_nodes_sharing_an_id(topic):
-    _, url, mac, box = topic
-    shared = uuid.uuid4().hex
-    call(url, "/v1/messages", mac, "POST", {**message("#release", text="mac"), "id": shared})
-    call(url, "/v1/messages", box, "POST", {**message("#release", sender="claude:bbb", text="box"), "id": shared})
-    call(url, "/v1/messages", mac, "POST", message("#release", text="third"))
-    seen, cursor = [], "0"
-    for _ in range(4):
-        page = call(url, f"/v1/topics/release/messages?limit=1&after={cursor}", box)[1]["messages"]
-        if not page:
-            break
-        seen.append(page[0]["text"])
-        cursor = page[0]["cursor"]
-    assert seen == ["mac", "box", "third"]
-
-
 def raw_post(url, token, body, headers):
     """Status of a POST sent with http.client, so the body can be streamed in chunks."""
     parts = urlsplit(url)
@@ -518,31 +388,248 @@ def test_a_chunked_body_growing_too_large_is_refused(two_nodes):
 
 
 @pytest.mark.parametrize("bad", [
-    {"id": "short"}, {"text": ""}, {"reply": "maybe"}, {"mode": "wake"}, {"to": "nowhere"}, {"to": "box/claude:nobody"}])
+    {"id": "short"}, {"text": ""}, {"reply": "maybe"}, {"mode": "wake"}, {"to": "nowhere"}, {"to": "box/claude:nobody"},
+    {"to": "#release"}, {"to": "@nobody"}])
 def test_a_malformed_message_is_refused(two_nodes, bad):
     _, url, mac, _ = two_nodes
     assert call(url, "/v1/messages", mac, "POST", {**message("box/claude:bbb"), **bad})[0] in (400, 404)
 
 
-def test_a_cursor_past_any_sqlite_integer_returns_an_empty_page(topic):
-    _, url, mac, box = topic
-    call(url, "/v1/messages", mac, "POST", message("#release"))
-    assert call(url, "/v1/topics/release/messages?after=9223372036854775808", box) == (200, {"messages": []})
+# --- messages to the user ------------------------------------------------------------------------
+
+def test_a_message_to_user_is_stored_for_the_person(two_nodes):
+    _, url, mac, _ = two_nodes
+    sent = message("user")
+    assert call(url, "/v1/messages", mac, "POST", sent)[1] == {
+        "id": sent["id"], "duplicate": False, "recipients": [{"to": "user", "status": "stored"}]}
 
 
-def test_a_published_checkout_revision_is_kept(tmp_path):
-    hub = Hub(str(tmp_path / "hub.db"))
-    hub.publish("box", [], revision="c" * 40)
-    assert hub.node_revision("box")[0] == "c" * 40
+def test_any_node_reads_a_note_another_node_filed(two_nodes):
+    _, url, mac, box = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("user", text="PR is green", name="@lead"))
+    notes = call(url, "/v1/user", box)[1]["messages"]
+    assert [(n["from"], n["name"], n["text"]) for n in notes] == [("mac/claude:aaa", "@lead", "PR is green")]
 
 
-def test_a_publication_without_a_revision_forgets_the_old_one(tmp_path):
-    hub = Hub(str(tmp_path / "hub.db"))
-    hub.publish("box", [], revision="c" * 40)
-    hub.publish("box", [])
-    assert hub.node_revision("box") == (None, None)
+def test_a_retried_note_is_stored_once(two_nodes):
+    _, url, mac, _ = two_nodes
+    sent = message("user")
+    call(url, "/v1/messages", mac, "POST", sent)
+    call(url, "/v1/messages", mac, "POST", sent)
+    assert len(call(url, "/v1/user", mac)[1]["messages"]) == 1
 
 
-def test_a_malformed_revision_is_refused(tmp_path):
-    with pytest.raises(HubError):
-        Hub(str(tmp_path / "hub.db")).publish("box", [], revision="main")
+def test_a_note_wakes_no_bridge(two_nodes):
+    _, url, mac, _ = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("user"))
+    assert call(url, "/v1/inbox", mac)[1] == {"messages": []}
+
+
+def test_after_skips_notes_already_read(two_nodes):
+    _, url, mac, _ = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("user", text="one"))
+    call(url, "/v1/messages", mac, "POST", message("user", text="two"))
+    assert [n["text"] for n in call(url, "/v1/user?after=1", mac)[1]["messages"]] == ["two"]
+
+
+def test_a_tag_keeps_only_notes_carrying_it(two_nodes):
+    _, url, mac, _ = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("user", text="deploy done", tags=["deploy"]))
+    call(url, "/v1/messages", mac, "POST", message("user", text="idea", tags=["ideas"]))
+    assert [n["text"] for n in call(url, "/v1/user?tag=deploy", mac)[1]["messages"]] == ["deploy done"]
+
+
+def test_last_is_the_newest_note_even_when_the_tag_skips_it(two_nodes):
+    _, url, mac, _ = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("user", tags=["deploy"]))
+    call(url, "/v1/messages", mac, "POST", message("user", tags=["ideas"]))
+    assert call(url, "/v1/user?tag=deploy", mac)[1]["last"] == 2
+
+
+@pytest.mark.parametrize("extra,status", [
+    ({"tags": ["Deploy"]}, 400),
+    ({"tags": list("abcdefghi")}, 400),
+    ({"name": 3}, 400),
+    ({"attachments": ["0" * 32]}, 400),
+    ({"from": "claude:bbb"}, 403),
+], ids=["upper-case tag", "too many tags", "non-string name", "attachment", "another node's session"])
+def test_a_malformed_note_is_refused(two_nodes, extra, status):
+    _, url, mac, _ = two_nodes
+    assert call(url, "/v1/messages", mac, "POST", message("user", **extra))[0] == status
+
+
+# --- invites: a connected node lets a new machine join without copying a token ------------------
+
+@pytest.fixture
+def inviter(hub):
+    """(state, url, token of the connected node `mac`)."""
+    state, url = hub
+    return state, url, state.add_token("mac")
+
+
+def invite(url, token, node="studio", **extra):
+    return call(url, "/v1/invites", token, "POST", {"node": node, **extra})
+
+
+def join(url, code):
+    return call(url, "/v1/join", None, "POST", {"code": code})
+
+
+def test_an_invite_needs_a_node_token(hub):
+    _, url = hub
+    assert invite(url, None)[0] == 401
+
+
+def test_an_invite_is_bound_to_its_node(inviter):
+    _, url, mac = inviter
+    assert invite(url, mac)[1]["node"] == "studio"
+
+
+def test_a_redeemed_invite_gives_the_node_its_token(inviter):
+    _, url, mac = inviter
+    token = join(url, invite(url, mac)[1]["code"])[1]["token"]
+    assert call(url, "/v1/whoami", token)[1] == {"node": "studio"}
+
+
+def test_an_invite_works_once(inviter):
+    _, url, mac = inviter
+    code = invite(url, mac)[1]["code"]
+    join(url, code)
+    assert join(url, code)[0] == 410
+
+
+def test_an_unknown_code_is_refused(inviter):
+    _, url, _ = inviter
+    assert join(url, "not-a-code-anyone-was-given")[0] == 404
+
+
+def test_a_join_without_a_code_is_refused(inviter):
+    _, url, _ = inviter
+    assert call(url, "/v1/join", None, "POST", {})[0] == 400
+
+
+def test_an_invite_for_a_node_with_a_token_is_refused(inviter):
+    _, url, mac = inviter
+    assert invite(url, mac, node="mac")[0] == 409
+
+
+def test_an_invite_with_replace_takes_over_the_node(inviter):
+    _, url, mac = inviter
+    join(url, invite(url, mac, node="mac", replace=True)[1]["code"])
+    assert call(url, "/v1/whoami", mac)[0] == 401
+
+
+def test_an_invite_without_replace_is_refused_once_the_node_got_a_token(inviter):
+    state, url, mac = inviter
+    code = invite(url, mac)[1]["code"]
+    state.add_token("studio")
+    assert join(url, code)[0] == 409
+
+
+@pytest.mark.parametrize("ttl", [59, 86401, "15m", True, 900.5])
+def test_an_invite_ttl_outside_a_minute_to_a_day_is_refused(inviter, ttl):
+    _, url, mac = inviter
+    assert invite(url, mac, ttl=ttl)[0] == 400
+
+
+def test_an_invite_for_a_malformed_node_is_refused(inviter):
+    _, url, mac = inviter
+    assert invite(url, mac, node="Studio Mac")[0] == 400
+
+
+def test_an_invite_expires_after_its_ttl(inviter):
+    state, url, mac = inviter
+    code = invite(url, mac)[1]["code"]
+    with sqlite3.connect(local_database(state)) as db:
+        db.execute("UPDATE invites SET expires = 0")
+    assert join(url, code)[0] == 410
+
+
+def test_the_relay_keeps_only_a_digest_of_the_code(inviter):
+    state, url, mac = inviter
+    code = invite(url, mac)[1]["code"]
+    with sqlite3.connect(local_database(state)) as db:
+        rows = db.execute("SELECT * FROM invites").fetchall()
+    assert code not in json.dumps(rows)
+
+
+# requests: a node asks another node's bridge, which answers on its ack ---------------------------
+
+@pytest.fixture
+def probe(two_nodes):
+    """mac sends box's bridge a request; returns (url, mac, box, the request, its delivery id)."""
+    _, url, mac, box = two_nodes
+    sent = message("box", mode="request", reply="none", text=json.dumps({"kind": "probe"}))
+    call(url, "/v1/messages", mac, "POST", sent)
+    return url, mac, box, sent, delivery_of(url, box)
+
+
+def test_a_request_reaches_the_target_nodes_bridge(probe):
+    url, _, box, _, _ = probe
+    assert call(url, "/v1/inbox?wait=0", box)[1]["messages"][0]["to"] == "bridge"
+
+
+def test_a_request_is_handed_out_as_a_request(probe):
+    url, _, box, _, _ = probe
+    assert call(url, "/v1/inbox?wait=0", box)[1]["messages"][0]["mode"] == "request"
+
+
+def test_a_request_answer_reaches_the_sender(probe):
+    url, mac, box, sent, delivery = probe
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "accepted", "result": {"rows": [1, 2]}})
+    assert call(url, f"/v1/messages/{sent['id']}", mac)[1]["recipients"][0]["result"] == {"rows": [1, 2]}
+
+
+def test_a_held_request_keeps_the_final_answer(probe):
+    url, mac, box, sent, delivery = probe
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "held"})
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "accepted", "result": {"address": "x"}})
+    assert call(url, f"/v1/messages/{sent['id']}", mac)[1]["recipients"][0]["result"] == {"address": "x"}
+
+
+def test_a_later_answer_does_not_replace_the_first(probe):
+    url, mac, box, sent, delivery = probe
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "refused", "result": {"error": "first"}})
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "accepted", "result": {"error": "second"}})
+    assert call(url, f"/v1/messages/{sent['id']}", mac)[1]["recipients"][0]["result"] == {"error": "first"}
+
+
+def test_a_result_that_is_not_an_object_is_refused(probe):
+    url, _, box, _, delivery = probe
+    assert call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "accepted", "result": [1]})[0] == 400
+
+
+def test_a_result_over_the_limit_is_refused(probe):
+    url, _, box, _, delivery = probe
+    assert call(url, "/v1/acks", box, "POST",
+                {"delivery": delivery, "outcome": "accepted", "result": {"x": "a" * 70_000}})[0] == 413
+
+
+def test_a_message_to_a_session_cannot_carry_a_result(two_nodes):
+    _, url, mac, box = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("box/claude:bbb"))
+    assert call(url, "/v1/acks", box, "POST",
+                {"delivery": delivery_of(url, box), "outcome": "accepted", "result": {"x": 1}})[0] == 400
+
+
+def test_a_request_to_an_unknown_node_is_refused(two_nodes):
+    _, url, mac, _ = two_nodes
+    assert call(url, "/v1/messages", mac, "POST", message("studio", mode="request", text="{}"))[0] == 404
+
+
+def test_a_request_to_a_session_address_is_refused(two_nodes):
+    _, url, mac, _ = two_nodes
+    assert call(url, "/v1/messages", mac, "POST", message("box/claude:bbb", mode="request", text="{}"))[0] == 400
+
+
+def test_a_request_from_another_nodes_session_is_refused(two_nodes):
+    _, url, mac, _ = two_nodes
+    assert call(url, "/v1/messages", mac, "POST",
+                message("box", sender="claude:bbb", mode="request", text="{}"))[0] == 403
+
+
+def test_a_request_without_an_answer_has_no_result(two_nodes):
+    _, url, mac, _ = two_nodes
+    sent = message("box", mode="request", text="{}")
+    call(url, "/v1/messages", mac, "POST", sent)
+    assert "result" not in call(url, f"/v1/messages/{sent['id']}", mac)[1]["recipients"][0]

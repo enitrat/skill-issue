@@ -1,57 +1,76 @@
-"""The live hub: routes messages between agents on different machines.
+"""The live relay: routes direct messages between agents on different machines.
 
 Each machine runs one bridge (`one-conv live serve`) that authenticates with its own node
-token, publishes its live sessions, and long-polls for deliveries addressed to them.
+token, publishes its live sessions (with the @names they chose), and long-polls for deliveries
+addressed to them. This relay serves no /v1/stream: a bridge whose upgrade it refuses long-polls
+/v1/inbox, so only the Cloudflare Worker relay (relay-worker/) pushes deliveries over a WebSocket.
 
 A message is a post, kept once under (sending node, client-generated id) with a hash of its
 payload, so a retry returns the first receipt and a different payload under the same id is a
-conflict. A post becomes one delivery per recipient, each with its own delivery id, which
-the receiving bridge acknowledges with an outcome. Topic history is read from posts, so a
-post is kept even when no other member is there yet.
+conflict. A post becomes one delivery to its recipient, with its own delivery id, which the
+receiving bridge acknowledges with an outcome the sender reads back with `status`.
 
 A node token vouches for the sessions its bridge publishes, not for each process on that
 machine. Only token hashes are stored. Delivery is at least once to the bridge; the bridge's
 ingress log is what keeps a retried delivery from prompting an agent twice.
 
-A topic is a channel of work, not a team roster. Its members are the sessions running now that
-joined it: membership ends shortly after a session stops being published, while the channel's
-posts, and the session that wrote each one, stay for whoever joins later. A session works in one
-channel (its first join, or the one it chooses with `work`) and only watches the others: a post
-wakes the channel's working members, and reaches watchers as an fyi, so a session busy with one
-channel is never pulled into another. Archived channels are hidden from the human's list and
-stay readable by everyone.
+A message to `user` is for the person, not an agent: it is filed as a note with optional tags
+that any of the person's nodes reads back in order through GET /v1/user, and no bridge is woken.
 
-A post from a trusted human (a node in `trusted_humans`, sending as "user") wakes every running
-member of its channel. Each session acks it (`acknowledge`), so the human sees who read it, and
-the sessions agree in the channel who does what. A human post that finds no running session is
-staffed at once: a spawn order to the preferred connected bridge that offers to start sessions,
-passed to the next one when it refuses or no session acks in time, and kept waiting for one to
-connect otherwise (`staffing`, keyed by the post's NODE:id).
+A connected node (or the relay's operator) can invite a new machine: POST /v1/invites returns
+a one-time code bound to a node name, kept only as a digest, that expires within a day.
+POST /v1/join, unauthenticated, trades the code for that node's token exactly once.
+
+A node can share one of its published sessions with a guest (POST /v1/shares): the grant is
+bound to that session's address, and only a digest of its secret is kept. Whoever holds the
+link `/s/<id>#<secret>` chats with that session alone through /v1/shares/<id>/messages, the
+secret in the X-Share-Secret header: a guest message becomes a delivery from `guest:<id>`
+(kind "guest") to the bound session, which answers with a message to `guest:<id>`. A guest
+reaches no other address, sees only its own exchange, and is refused while the session is
+offline rather than queued. A guest's agent uses the same share through its MCP server,
+`/s/<id>/mcp` (share_mcp.py), with the secret as its bearer token. The person gets a note tagged `share` when a share is made and
+when its guest first writes.
+
+The board (hub_board.py) keeps notes on shared topics under /v1/board: posted once, read by
+whoever pulls them, never delivered to anyone.
+
+A post with mode `request` is for a node's bridge rather than a session: `to` is a node name,
+the delivery reaches that node as `to: "bridge"`, and `text` is the request (`live teleport`
+asks another machine what it lacks for a session, then to start it there). The bridge answers
+with its final ack, which may carry a JSON `result` the sender reads back with `status`.
+A bridge that does not know requests refuses them like any address that is not a session.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-
-from . import summary
+from pathlib import Path
 
 NODE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-TOPIC = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
-# A session on the reporting node itself: harness:id, never a human or another node's route.
-LOCAL_AGENT = re.compile(r"[a-z]+:[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-REPORT_BATCH = 100
 # What the receiving bridge reports: the adapter accepted it (not that the agent read it),
 # the adapter refused it, or the bridge cannot tell (it crashed between claiming and reporting).
-OUTCOMES = ("accepted", "refused", "unconfirmed")
-MODES = ("push", "fyi")
-# Images a human attaches to a message: stored on the hub, fetched by the receiving bridge and the workspace.
+# `held` is provisional: the bridge keeps a when=idle message for a busy session and reports
+# one of the others once it leaves; a held delivery is not handed out again.
+OUTCOMES = ("accepted", "refused", "unconfirmed", "held")
+# request: for the receiving node's bridge itself, answered with a result on the ack.
+MODES = ("push", "fyi", "request")
+# The address a request delivery carries: the receiving node's bridge.
+BRIDGE = "bridge"
+# A request's answer is small: a list of checks, or the address of a started session.
+RESULT_LIMIT = 65_536
+# now: delivered at once; idle: the receiving bridge holds it while the session is busy.
+WHEN = ("now", "idle")
+REPLIES = ("expected", "none", "inline")
+# Images a sender attaches to a message: stored on the relay, fetched by the receiving bridge.
 ATTACHMENT_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 ATTACHMENT_LIMIT = 10_000_000
 ATTACHMENTS_PER_MESSAGE = 4
@@ -62,60 +81,89 @@ MAX_BODY = MAX_TEXT * 6 + 4096
 MAX_WAIT = 30.0
 # A node that has not published or polled for this long is listed as offline.
 LEASE_SECONDS = 60.0
-# A member whose session has not been published for this long leaves its topics; a bridge
-# restart is shorter, so a running session keeps its channels.
-MEMBER_GRACE_SECONDS = 600.0
-# A spawn order nobody has turned into a claim by then goes to the next spawner, else the cloud.
-SPAWN_FALLBACK_SECONDS = 90.0
-# Spawn orders one request gets at most: every connected spawner first, then the same ones again,
-# so a start that failed by accident is retried and a machine that always fails starts no loop.
-SPAWN_ATTEMPTS = 3
-# Only requests created or released this recently are staffed, so old unowned ones never start sessions.
-STAFF_WINDOW_SECONDS = 3600.0
-SPAWN_HARNESSES = ("claude", "codex", "omp")
 # The apps a published session can name beside its harness.
 PRODUCTS = ("cursor-cli", "cursor-ide")
+# The address of the person every node works for; no session can publish it.
+USER = "user"
+TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+TAGS_PER_NOTE = 8
+NAME_LIMIT = 200
+NOTES_LIMIT = 200
+# An invite is short-lived: long enough to walk to the other machine, never a standing credential.
+INVITE_TTL = 15 * 60
+INVITE_TTL_MIN = 60
+INVITE_TTL_MAX = 24 * 3600
+# Used and expired invites are kept this long for the operator to see, then pruned.
+INVITE_KEEP = 7 * 24 * 3600
+MAX_CODE = 256
+# Shares: a guest link to one session, valid a day by default and a month at most.
+SHARE_ID = re.compile(r"[0-9a-f]{16}")
+GUEST = "guest:"
+SHARE_TTL = 24 * 3600
+SHARE_TTL_MIN = 60
+SHARE_TTL_MAX = 30 * 24 * 3600
+# Expired and revoked shares, with their exchange, are kept this long for the owner to list.
+SHARE_KEEP = 7 * 24 * 3600
+LABEL_LIMIT = 64
+# A guest sends text only, at most GUEST_TEXT bytes, GUEST_RATE messages per GUEST_WINDOW seconds.
+GUEST_TEXT = 8192
+GUEST_BODY = 64 * 1024
+GUEST_RATE = 20
+GUEST_WINDOW = 300
+GUEST_PAGE = 200
+# A guest's GET waits at most this long for an answer; the share's MCP `ask` waits by checking every GUEST_POLL.
+GUEST_WAIT = 30.0
+GUEST_POLL = 0.25
+MAX_SECRET = 256
+SHARE_HEADER = "x-share-secret"
+INACTIVE = "this link is no longer active"
+SHARE_TAG = "share"
+# The guest page: one static file this relay and the Worker both serve.
+SHARE_PAGE = Path(__file__).resolve().parents[2] / "relay-worker" / "src" / "share-page.html"
+# The page runs only its own inline code and talks only to this origin.
+PAGE_HEADERS = {
+    "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                               "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+}
+# CREATE IF NOT EXISTS only: a database holding other tables or extra nullable columns opens unchanged.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tokens (node TEXT PRIMARY KEY, hash TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS nodes (node TEXT PRIMARY KEY, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (node TEXT NOT NULL, address TEXT NOT NULL, name TEXT, title TEXT, cwd TEXT,
-    status TEXT, updated REAL NOT NULL, PRIMARY KEY (node, address));
-CREATE TABLE IF NOT EXISTS members (topic TEXT NOT NULL, node TEXT NOT NULL, address TEXT NOT NULL,
-    joined REAL NOT NULL, PRIMARY KEY (topic, node, address));
+    status TEXT, updated REAL NOT NULL, product TEXT NOT NULL DEFAULT '', PRIMARY KEY (node, address));
 CREATE TABLE IF NOT EXISTS posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, from_node TEXT NOT NULL, id TEXT NOT NULL,
-    digest TEXT NOT NULL, target TEXT NOT NULL, sender TEXT NOT NULL, topic TEXT, reply TEXT NOT NULL,
-    mode TEXT NOT NULL DEFAULT 'push',
-    text TEXT NOT NULL, created REAL NOT NULL, UNIQUE (from_node, id));
-CREATE INDEX IF NOT EXISTS by_topic ON posts (topic, seq);
+    digest TEXT NOT NULL, target TEXT NOT NULL, sender TEXT NOT NULL, reply TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'push', text TEXT NOT NULL, created REAL NOT NULL, attachments TEXT,
+    timing TEXT NOT NULL DEFAULT 'now', UNIQUE (from_node, id));
 CREATE TABLE IF NOT EXISTS deliveries (delivery TEXT PRIMARY KEY, post INTEGER NOT NULL REFERENCES posts (seq),
-    to_node TEXT NOT NULL, to_address TEXT NOT NULL, taken REAL, outcome TEXT, outcome_at REAL,
+    to_node TEXT NOT NULL, to_address TEXT NOT NULL, taken REAL, outcome TEXT, outcome_at REAL, result TEXT,
     UNIQUE (post, to_node, to_address));
 CREATE INDEX IF NOT EXISTS pending ON deliveries (to_node, outcome, post);
-CREATE TABLE IF NOT EXISTS welcomed (node TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY (node, address));
-CREATE TABLE IF NOT EXISTS session_seen (node TEXT NOT NULL, address TEXT NOT NULL, seen REAL NOT NULL,
-    PRIMARY KEY (node, address));
-CREATE TABLE IF NOT EXISTS spawners (node TEXT PRIMARY KEY, harness TEXT NOT NULL, updated REAL NOT NULL);
--- The git identity each node's user commits as; a cloud box commits as the human's own machine does.
-CREATE TABLE IF NOT EXISTS git_identities (node TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL,
-    priority INTEGER NOT NULL, updated REAL NOT NULL);
--- The one-conv commit each node's checkout is at, so the controller sees a cloud box drift off what it provisioned.
-CREATE TABLE IF NOT EXISTS node_revisions (node TEXT PRIMARY KEY, revision TEXT NOT NULL, updated REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS archived_topics (topic TEXT PRIMARY KEY, at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS post_acks (post INTEGER NOT NULL, node TEXT NOT NULL, address TEXT NOT NULL, at REAL NOT NULL,
-    PRIMARY KEY (post, node, address));
-CREATE TABLE IF NOT EXISTS staffing (task TEXT NOT NULL, version INTEGER NOT NULL, route TEXT NOT NULL,
-    state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
-    PRIMARY KEY (task, version));
-CREATE TABLE IF NOT EXISTS topic_summaries (topic TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL,
-    text TEXT NOT NULL, author TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (topic, lo, hi));
 CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, node TEXT NOT NULL, media_type TEXT NOT NULL,
     size INTEGER NOT NULL, body BLOB NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS notes (seq INTEGER PRIMARY KEY AUTOINCREMENT, from_node TEXT NOT NULL, id TEXT NOT NULL,
+    digest TEXT NOT NULL, sender TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, tags TEXT NOT NULL,
+    created REAL NOT NULL, UNIQUE (from_node, id));
+CREATE TABLE IF NOT EXISTS invites (hash TEXT PRIMARY KEY, node TEXT NOT NULL, inviter TEXT NOT NULL,
+    takes_over INTEGER NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, used REAL);
+CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, hash TEXT NOT NULL, node TEXT NOT NULL, address TEXT NOT NULL,
+    label TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, revoked REAL, first_used REAL);
+CREATE TABLE IF NOT EXISTS share_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, share TEXT NOT NULL,
+    side TEXT NOT NULL, from_node TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, text TEXT NOT NULL,
+    created REAL NOT NULL, post INTEGER, UNIQUE (from_node, id));
+CREATE INDEX IF NOT EXISTS share_exchange ON share_messages (share, seq);
 """
-GENERAL = "general"
+# A guest's post has no sending node; its sender is guest:<share id>, whose share gives the label.
+PENDING = ("SELECT d.delivery, p.id, d.to_address, p.from_node, p.sender, p.reply, p.mode, p.text, p.created,"
+           " p.attachments, p.timing, s.label FROM deliveries d JOIN posts p ON p.seq = d.post"
+           " LEFT JOIN shares s ON p.from_node = '' AND p.sender = 'guest:' || s.id")
 
 
 class HubError(Exception):
-    """A request the hub refuses, with the HTTP status to answer it with."""
+    """A request the relay refuses, with the HTTP status to answer it with."""
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -132,56 +180,33 @@ def _online(seen: float, published: float, now: float) -> bool:
 
 
 def split_address(address: str) -> tuple[str, str]:
-    """Split an agent or a published human's canonical return route."""
+    """Split a remote session address NODE/harness:id."""
     node, sep, local = address.partition("/")
-    if not sep or not NODE.fullmatch(node) or (local != "user" and ":" not in local) or "/" in local.split(":", 1)[0]:
-        raise HubError(400, f"a remote address is NODE/harness:id, not {address!r}")
+    if not sep or not NODE.fullmatch(node) or ":" not in local or "/" in local:
+        raise HubError(400, f"a remote address is NODE/harness:id or @name, not {address!r}")
     return node, local
 
 
 class Hub:
-    """The hub's state in one SQLite file, safe for the server's threads."""
+    """The relay's state in one SQLite file, safe for the server's threads."""
 
     def __init__(self, path: str):
         self.path, self.lock = path, threading.Lock()
-        # Nodes whose "user" is an authenticated human (the workspace): its posts wake every running session.
-        self.trusted_humans: set[str] = set()
-        # Spawners being put to sleep: their offer is ignored, so no spawn order reaches a machine that is stopping.
-        self.paused_spawners: set[str] = set()
         with self._db() as db:
             db.executescript(SCHEMA)
-            posts = {row[1] for row in db.execute("PRAGMA table_info(posts)")}
-            # Posts a node reported after delivering them itself; they never had a hub delivery to take.
-            if "reported" not in posts:
-                db.execute("ALTER TABLE posts ADD COLUMN reported INTEGER NOT NULL DEFAULT 0")
-            # "system" for an instruction the hub issued itself, which no human or agent wrote.
-            if "kind" not in posts:
-                db.execute("ALTER TABLE posts ADD COLUMN kind TEXT")
-            # JSON list of the images attached to the post: id, media_type and size of each.
-            if "attachments" not in posts:
-                db.execute("ALTER TABLE posts ADD COLUMN attachments TEXT")
-            members = {row[1] for row in db.execute("PRAGMA table_info(members)")}
-            # When the member's session was last published; membership ends a grace period after it.
-            if "seen" not in members:
-                db.execute("ALTER TABLE members ADD COLUMN seen REAL")
-            # 1 for the channel the session works in; memberships from before only watch.
-            if "work" not in members:
-                db.execute("ALTER TABLE members ADD COLUMN work INTEGER NOT NULL DEFAULT 0")
-            # Higher first: a machine the user does not pay for outranks a cloud box.
-            if "priority" not in {row[1] for row in db.execute("PRAGMA table_info(spawners)")}:
-                db.execute("ALTER TABLE spawners ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
-            # Space-separated spawner nodes already ordered to start a session for this request.
-            if "tried" not in {row[1] for row in db.execute("PRAGMA table_info(staffing)")}:
-                db.execute("ALTER TABLE staffing ADD COLUMN tried TEXT NOT NULL DEFAULT ''")
-            sessions = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
-            # Which app of the harness the session runs in, from PRODUCTS, or empty.
-            if "product" not in sessions:
-                db.execute("ALTER TABLE sessions ADD COLUMN product TEXT NOT NULL DEFAULT ''")
-            deliveries = {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}
-            # A delivery can wake its recipient while the same post only informs the others.
-            for column in ("mode",):
-                if column not in deliveries:
-                    db.execute(f"ALTER TABLE deliveries ADD COLUMN {column} TEXT")
+            # A relay database from before transcript grants gains the flag, every old share being messaging only.
+            if "transcript" not in {row[1] for row in db.execute("PRAGMA table_info(shares)")}:
+                db.execute("ALTER TABLE shares ADD COLUMN transcript INTEGER NOT NULL DEFAULT 0")
+            # A relay database from before `when` existed gains the column, every old post being `now`.
+            if "timing" not in {row[1] for row in db.execute("PRAGMA table_info(posts)")}:
+                db.execute("ALTER TABLE posts ADD COLUMN timing TEXT NOT NULL DEFAULT 'now'")
+            # A relay database from before requests existed gains the column for their answers.
+            if "result" not in {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}:
+                db.execute("ALTER TABLE deliveries ADD COLUMN result TEXT")
+        from .hub_board import SCHEMA as BOARD_SCHEMA, Board
+        with self._db() as db:
+            db.executescript(BOARD_SCHEMA)
+        self.board = Board(self)
 
     @contextmanager
     def _db(self):
@@ -192,7 +217,7 @@ class Hub:
         finally:
             connection.close()
 
-    # Tokens are managed on the hub's own machine; the server never creates them.
+    # Tokens are managed on the relay's own machine; the server never creates them.
     def add_token(self, node: str) -> str:
         if not NODE.fullmatch(node):
             raise HubError(400, f"node names are lowercase letters, digits and dashes: {node!r}")
@@ -205,10 +230,53 @@ class Hub:
         with self.lock, self._db() as db:
             removed = db.execute("DELETE FROM tokens WHERE node = ?", (node,)).rowcount
             db.execute("DELETE FROM sessions WHERE node = ?", (node,))
-            db.execute("DELETE FROM members WHERE node = ?", (node,))
-            db.execute("DELETE FROM welcomed WHERE node = ?", (node,))
             db.execute("DELETE FROM nodes WHERE node = ?", (node,))
         return bool(removed)
+
+    def create_invite(self, by: str, node, ttl=INVITE_TTL, replace=False) -> dict:
+        """A one-time code that `redeem_invite` trades for NODE's token; `by` is the inviting node ("" for the operator).
+
+        A node that already has a token is refused unless `replace`, so an invite never
+        silently takes over a running machine's identity.
+        """
+        if not isinstance(node, str) or not NODE.fullmatch(node):
+            raise HubError(400, f"node names are lowercase letters, digits and dashes: {node!r}")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not INVITE_TTL_MIN <= ttl <= INVITE_TTL_MAX:
+            raise HubError(400, f"ttl is a whole number of seconds from {INVITE_TTL_MIN} to {INVITE_TTL_MAX}")
+        if not isinstance(replace, bool):
+            raise HubError(400, "replace is true or false")
+        code, now = secrets.token_urlsafe(24), time.time()
+        with self.lock, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not replace and db.execute("SELECT 1 FROM tokens WHERE node = ?", (node,)).fetchone():
+                raise HubError(409, f"node {node} already has a token; invite with replace to take it over")
+            db.execute("DELETE FROM invites WHERE expires < ?", (now - INVITE_KEEP,))
+            db.execute("INSERT INTO invites VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                       (_hash(code), node, by, int(replace), now, now + ttl))
+        return {"node": node, "code": code, "expires": now + ttl}
+
+    def redeem_invite(self, code) -> dict:
+        """NODE's new token for an unused, unexpired invite code; the code is spent in the same transaction."""
+        if not isinstance(code, str) or not code or len(code) > MAX_CODE:
+            raise HubError(400, "code is the invite code `one-conv live invite` printed")
+        digest = _hash(code)
+        with self.lock, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT hash, node, takes_over, expires, used FROM invites").fetchall()
+            found = next((row for row in rows if hmac.compare_digest(row[0], digest)), None)
+            if found is None:
+                raise HubError(404, "unknown invite code")
+            stored, node, replace, expires, used = found
+            if used is not None:
+                raise HubError(410, "this invite was already used; ask for a new one with `one-conv live invite`")
+            if expires < time.time():
+                raise HubError(410, "this invite expired; ask for a new one with `one-conv live invite`")
+            if not replace and db.execute("SELECT 1 FROM tokens WHERE node = ?", (node,)).fetchone():
+                raise HubError(409, f"node {node} got a token after this invite was made; ask for one with --replace")
+            token = secrets.token_urlsafe(32)
+            db.execute("UPDATE invites SET used = ? WHERE hash = ?", (time.time(), stored))
+            db.execute("INSERT OR REPLACE INTO tokens VALUES (?, ?, ?)", (node, _hash(token), time.time()))
+        return {"node": node, "token": token}
 
     def node_for(self, token: str | None) -> str:
         """The node a bearer token belongs to; the request's identity comes only from here."""
@@ -223,7 +291,7 @@ class Hub:
         raise HubError(401, "unknown or revoked token")
 
     def authenticated_node(self, request) -> str:
-        """Authenticate node extensions with bearer authority, never browser cookies."""
+        """The node behind exactly one bearer authorization header."""
         values = request.headers.getlist("authorization")
         if len(values) != 1:
             raise HubError(401, "exactly one bearer authorization header is required")
@@ -235,29 +303,10 @@ class Hub:
     def _seen(self, db, node: str) -> None:
         db.execute("INSERT OR REPLACE INTO nodes VALUES (?, ?)", (node, time.time()))
 
-    def publish(self, node: str, sessions, spawn: object = None, priority: object = 0, git_user: object = None,
-                revision: object = None) -> int:
-        """Replace this node's published sessions and renew its lease; a name already taken is refused.
-
-        `spawn` is the harness this node's bridge starts a session with when the hub asks it to,
-        or None when it starts none; spawners with a higher `priority` are asked first.
-        `git_user` ({name, email}) is the identity this node's user commits as, kept after it goes offline.
-        `revision` is the commit of this node's one-conv checkout.
-        """
-        if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)):
-            raise HubError(400, "revision is a 40-hex commit, or absent")
-        if git_user is not None and (not isinstance(git_user, dict) or set(git_user) != {"name", "email"}
-                                     or not all(isinstance(v, str) and 0 < len(v) <= 256
-                                                and not any(ord(c) < 32 for c in v) for v in git_user.values())):
-            raise HubError(400, "git_user is {name, email}, or absent")
+    def publish(self, node: str, sessions) -> int:
+        """Replace this node's published sessions and renew its lease; a name already taken is refused."""
         if not isinstance(sessions, list):
             raise HubError(400, "sessions must be a list")
-        if spawn is not None and spawn not in SPAWN_HARNESSES:
-            raise HubError(400, f"spawn is one of {', '.join(SPAWN_HARNESSES)}, or absent")
-        if priority is None:
-            priority = 0
-        if type(priority) is not int or not -1000 <= priority <= 1000:
-            raise HubError(400, "spawn_priority is an integer between -1000 and 1000")
         rows, names, addresses = [], set(), set()
         for item in sessions:
             if not isinstance(item, dict) or not isinstance(item.get("address"), str) or "/" in item["address"]:
@@ -284,355 +333,8 @@ class Hub:
             db.execute("DELETE FROM sessions WHERE node = ?", (node,))
             db.executemany("INSERT INTO sessions (node, address, name, title, cwd, status, updated, product)"
                            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
-            now = time.time()
-            db.executemany("INSERT OR REPLACE INTO session_seen VALUES (?, ?, ?)", [(node, r[1], now) for r in rows])
-            db.executemany("UPDATE members SET seen = ? WHERE node = ? AND address = ?", [(now, node, r[1]) for r in rows])
-            if spawn is None or node in self.paused_spawners:
-                db.execute("DELETE FROM spawners WHERE node = ?", (node,))
-            else:
-                db.execute("INSERT OR REPLACE INTO spawners (node, harness, updated, priority) VALUES (?, ?, ?, ?)",
-                           (node, spawn, now, priority))
-            if git_user is not None:
-                db.execute("INSERT OR REPLACE INTO git_identities VALUES (?, ?, ?, ?, ?)",
-                           (node, git_user["name"], git_user["email"], priority, now))
-            if revision is None:
-                db.execute("DELETE FROM node_revisions WHERE node = ?", (node,))
-            else:
-                db.execute("INSERT OR REPLACE INTO node_revisions VALUES (?, ?, ?)", (node, revision, now))
             self._seen(db, node)
-            # A clock read before _seen would put this node's lease in the future and count its sessions offline.
-            self._sweep(db, time.time())
         return len(rows)
-
-    def sweep(self) -> list[dict]:
-        """End stale memberships and staff waiting human posts."""
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            return self._sweep(db, time.time())
-
-    def _sweep(self, db, now: float) -> list[dict]:
-        """End stale memberships and staff waiting human posts; returns nothing worth reporting."""
-        # A session last published before the grace period, on any node, has left its topics.
-        db.execute("DELETE FROM members WHERE address != 'user' AND IFNULL(seen, joined) < ? AND NOT EXISTS ("
-                   "SELECT 1 FROM sessions s JOIN nodes n ON n.node = s.node WHERE s.node = members.node"
-                   " AND s.address = members.address AND n.seen >= ?)",
-                   (now - MEMBER_GRACE_SECONDS, now - LEASE_SECONDS))
-        self._staff_waiting(db, now)
-        return []
-
-    # ── staffing: from no running session to one ─────────────────────────────────────────────────
-
-    def _running(self, db, topic: str | None, now: float, since: float | None = None) -> bool:
-        """Whether a session is running in this channel to read a human post; with `since`, one that joined since then."""
-        if not topic:
-            return False
-        recent = None if since is None else {(n, a) for n, a in db.execute(
-            "SELECT node, address FROM members WHERE topic = ? AND joined >= ?", (topic, since))}
-        return any(a != "user" and work and self._available(db, f"{n}/{a}", now)
-                   and (recent is None or (n, a) in recent) for n, a, work in self._members(db, topic))
-
-    @staticmethod
-    def _undelivered(db, seq: int) -> bool:
-        """Whether every session this post was to wake failed to take it, so none can be reading it."""
-        outcomes = [row[0] for row in db.execute(
-            "SELECT d.outcome FROM deliveries d JOIN posts p ON p.seq = d.post WHERE d.post = ? AND d.to_address != 'user'"
-            " AND COALESCE(d.mode, p.mode) = 'push'", (seq,))]
-        return bool(outcomes) and all(outcome in ("refused", "unconfirmed") for outcome in outcomes)
-
-    def _human_post(self, db, seq: int) -> dict | None:
-        row = db.execute("SELECT from_node, id, sender, topic, text, created, mode FROM posts WHERE seq = ?",
-                         (seq,)).fetchone()
-        if row is None:
-            return None
-        node, ident, sender, topic, text, created, mode = row
-        # A teammate request is filed fyi: it wakes nobody and asks for one more session, not for the running ones.
-        return {"key": f"{node}:{ident}", "seq": seq, "topic": topic, "text": text, "created": created,
-                "created_by": f"{node}/{sender}", "teammate": mode == "fyi"}
-
-    def _spawners(self, db, now: float, tried=()) -> list[tuple[str, str]]:
-        """Connected spawners not yet tried, the preferred first."""
-        # Only a bridge publication renews `updated`; MCP calls on that node keep `nodes.seen` fresh without a bridge.
-        rows = db.execute("SELECT s.node, s.harness FROM spawners s JOIN nodes n ON n.node = s.node"
-                          " WHERE n.seen >= ? AND s.updated >= ? ORDER BY s.priority DESC, s.updated DESC",
-                          (now - LEASE_SECONDS, now - LEASE_SECONDS)).fetchall()
-        return [(node, harness) for node, harness in rows if node not in tried]
-
-    def _next_spawner(self, db, now: float, tried: list[str], refused=()) -> tuple[str, str] | None:
-        """A connected spawner not yet tried, the preferred first; once all were, any that did not refuse,
-        within SPAWN_ATTEMPTS orders."""
-        spawners = self._spawners(db, now, tried)
-        if not spawners and len(tried) < SPAWN_ATTEMPTS:
-            spawners = [s for s in self._spawners(db, now) if s[0] not in refused]
-        return spawners[0] if spawners else None
-
-    def _refusers(self, db, node: str, tried: list[str], spawn_ids: list[str]) -> set[str]:
-        """The spawners that refused this request's orders."""
-        if not spawn_ids:
-            return set()
-        refused = {row[0] for row in db.execute(
-            f"SELECT p.id FROM posts p JOIN deliveries d ON d.post = p.seq WHERE p.from_node = ? AND p.kind = 'system'"
-            f" AND d.outcome = 'refused' AND p.id IN ({','.join('?' * len(spawn_ids))})", (node, *spawn_ids))}
-        return {n for n, ident in zip(tried, spawn_ids) if ident in refused}
-
-    @staticmethod
-    def _spawn_id(key: str, earlier: list[str], node: str) -> str:
-        """The id of the order sent to `node` after orders to `earlier`; each order of a request has its own.
-
-        The first order and each node's first fallback order keep the ids they always had.
-        """
-        suffix = "" if not earlier else f":{node}" if node not in earlier else f":{node}:{len(earlier)}"
-        return hashlib.sha256(f"{key}:spawn{suffix}".encode()).hexdigest()[:32]
-
-    def _order_spawn(self, db, post: dict, node: str, harness: str, earlier: list[str]) -> str:
-        """Queue a spawn order for this post to one spawner; returns its route."""
-        route = f"{node}/spawn:{harness}"
-        from_node, _, sender = post["created_by"].partition("/")
-        digest = hashlib.sha256(json.dumps(["spawn", post["key"], node, len(earlier)]).encode()).hexdigest()
-        self._insert(db, from_node, self._spawn_id(post["key"], earlier, node), digest, route, sender, post["topic"],
-                     "expected", "push", self.spawn_prompt(post, self._predecessors(db, post["topic"])), [(node, f"spawn:{harness}", None)], kind="system")
-        return route
-
-    def _staff(self, db, post: dict, now: float) -> dict:
-        """Start a session for a human post nobody runs to read: a spawn order to a connected spawner, else the cloud."""
-        row = db.execute("SELECT route, state FROM staffing WHERE task = ? AND version = 1", (post["key"],)).fetchone()
-        if row:
-            return {"route": row[0], "state": row[1]}
-        if not post["teammate"] and self._staffing_topic(db, post["topic"], now):
-            # The session already being started for this channel reads this post when it joins.
-            return {"route": "", "state": "joined"}
-        spawner = self._next_spawner(db, now, [])
-        if spawner is None:
-            db.execute("INSERT INTO staffing (task, version, route, state, detail, created, updated)"
-                       " VALUES (?, 1, 'cloud', 'cloud', '', ?, ?)", (post["key"], now, now))
-            return {"route": "cloud", "state": "cloud"}
-        node, harness = spawner
-        route = self._order_spawn(db, post, node, harness, [])
-        db.execute("INSERT INTO staffing (task, version, route, state, detail, created, updated, tried)"
-                   " VALUES (?, 1, ?, 'node', '', ?, ?, ?)", (post["key"], route, now, now, node))
-        return {"route": route, "state": "node"}
-
-    @staticmethod
-    def _staffing_topic(db, topic: str | None, now: float) -> bool:
-        """Whether a session is being started for another recent human post of this channel."""
-        return topic is not None and db.execute(
-            "SELECT 1 FROM staffing s JOIN posts p ON s.task = p.from_node || ':' || p.id WHERE p.topic = ?"
-            " AND p.mode = 'push' AND s.state IN ('node', 'cloud') AND s.created >= ?",
-            (topic, now - STAFF_WINDOW_SECONDS)).fetchone() is not None
-
-    def request_teammate(self, node: str, sender: str, msg_id: str, topic: str, text: str) -> dict:
-        """File a request for one more session in a channel and start it on a spawner, like a post nobody runs.
-
-        The request is a visible fyi post: it wakes none of the sessions already there, and the session
-        started for it acks it. A retry with the same id returns the first request's staffing.
-        """
-        if not MESSAGE_ID.fullmatch(msg_id):
-            raise HubError(400, "id must be 32 lowercase hex characters, chosen by the sender")
-        if not TOPIC.fullmatch(topic):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        if not text.strip() or len(text) > MAX_TEXT:
-            raise HubError(400, f"a teammate request is between 1 and {MAX_TEXT} characters")
-        target = f"#{topic}"
-        digest = hashlib.sha256(json.dumps(["teammate", target, sender, text]).encode()).hexdigest()
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            now = time.time()
-            existing = db.execute("SELECT seq, digest FROM posts WHERE from_node = ? AND id = ?", (node, msg_id)).fetchone()
-            if existing and existing[1] != digest:
-                raise HubError(409, "this id was already used for a different message")
-            seq = existing[0] if existing else self._insert(
-                db, node, msg_id, digest, target, sender, topic, "expected", "fyi", text,
-                [(n, a, "fyi") for n, a, _ in self._members(db, topic) if (n, a) != (node, sender)])
-            staffed = self._staff(db, self._human_post(db, seq), now)
-        return {"id": msg_id, "status": staffed["state"], "route": staffed["route"]}
-
-    def _predecessors(self, db, topic: str | None, limit: int = 3) -> list[str]:
-        """Agent sessions that posted in this channel, the most recent first: the work a new session takes over."""
-        if not topic:
-            return []
-        rows = db.execute("SELECT from_node, sender FROM posts WHERE topic = ? AND sender != 'user' AND kind IS NULL"
-                          " GROUP BY from_node, sender ORDER BY MAX(seq) DESC LIMIT ?", (topic, limit)).fetchall()
-        return [f"{node}/{sender}" for node, sender in rows if ":" in sender]
-
-    @staticmethod
-    def spawn_prompt(post: dict, predecessors: list[str] = ()) -> str:
-        """The first prompt of a session started for a human post: take over, join, ack, sync, answer."""
-        ident = post["key"].partition(":")[2]
-        takeover = ""
-        if post.get("teammate"):
-            # The sessions already in the channel keep running: this one joins them rather than taking over.
-            return (f"{post['created_by']} asked for one more session in #{post['topic']}, and this session was"
-                    f" started for it.\n\nRequest:\n{post['text']}\n\n"
-                    f"1. Join #{post['topic']} with the join_topic tool (work=true): it catches you up on the channel,"
-                    " where other sessions may already be working.\n"
-                    f"2. Ack the request with the ack tool (message_id=\"{ident}\").\n"
-                    f"3. Do what it asks, talking in #{post['topic']}. Before starting a piece of work, say in the"
-                    " channel what you take, and leave anything already taken to whoever took it.\n"
-                    "4. This machine can disappear at any time: `git pull` every repository before working in it, and"
-                    " commit and push every change as soon as it is made. AGENTS.md in this folder has the details.")
-        if predecessors:
-            # Any agent can read any session from any machine: that is what lets this one continue the work.
-            takeover = ("Sessions that worked in this channel before, the most recent first (they are not running now;"
-                        " their machine may be asleep or gone):\n" + "".join(f"- {a}\n" for a in predecessors) +
-                        "Take over their work: before anything else, read the most recent one with read_conversation"
-                        " (query=its address, namespace=\"local\"; around=a message id to zoom in), and the others as"
-                        " needed, then continue exactly where it stopped. Its pushed branches are on the remote; work it"
-                        " did not push is lost, so redo it.\n\n")
-        return (f"{post['created_by']} posted in #{post['topic']} and no session was running there, so this session"
-                f" was started for it.\n\nMessage:\n{post['text']}\n\n{takeover}"
-                f"1. Join #{post['topic']} with the join_topic tool (work=true): it is your work channel, and"
-                " only its posts wake you.\n"
-                f"2. Ack the message with the ack tool (message_id=\"{ident}\").\n"
-                f"3. Work it and answer in #{post['topic']}. Other sessions may join: before starting a piece of work,"
-                " say in the channel what you take, and leave anything already taken to whoever took it. To dig into"
-                " an earlier session, read it with read_conversation using a message's sender address.\n"
-                "4. This machine can disappear at any time: `git pull` every repository before working in it, and"
-                " commit and push every change as soon as it is made. AGENTS.md in this folder has the details.")
-
-    def _staff_waiting(self, db, now: float) -> None:
-        """Staff recent human posts nobody acked or runs to read, pass stalled spawn orders on to the next spawner, close the rest."""
-        humans = tuple(f"{node}" for node in self.trusted_humans)
-        if humans:
-            rows = db.execute(
-                f"SELECT p.seq FROM posts p WHERE p.from_node IN ({','.join('?' * len(humans))}) AND p.sender = 'user'"
-                " AND p.target LIKE '#%' AND p.reply = 'expected' AND p.mode = 'push' AND p.kind IS NULL"
-                " AND p.created >= ? AND NOT EXISTS (SELECT 1 FROM post_acks a WHERE a.post = p.seq)",
-                (*humans, now - STAFF_WINDOW_SECONDS)).fetchall()
-            for (seq,) in rows:
-                post = self._human_post(db, seq)
-                # A post no working session could be handed is as unread as one in a channel nobody runs.
-                if not self._running(db, post["topic"], now) or self._undelivered(db, seq):
-                    self._staff(db, post, now)
-        for key, route, state, updated, tried, created in db.execute(
-                "SELECT task, route, state, updated, tried, created FROM staffing"
-                " WHERE state IN ('node', 'cloud')").fetchall():
-            node, _, ident = key.partition(":")
-            # Rows staffed before `tried` existed name their only spawner in the route.
-            tried = tried.split() or ([route.partition("/")[0]] if route != "cloud" else [])
-            spawn_ids = [self._spawn_id(key, tried[:i], n) for i, n in enumerate(tried)]
-            seq = db.execute("SELECT seq, topic, mode FROM posts WHERE from_node = ? AND id = ?", (node, ident)).fetchone()
-            acked = seq is not None and db.execute("SELECT 1 FROM post_acks WHERE post = ?", (seq[0],)).fetchone()
-            # A session that joined the channel to work reads the post there, even before acking it.
-            joined = seq is not None and seq[2] == "push" and self._running(db, seq[1], now, since=created)
-            if seq is None or acked or joined:
-                db.execute("UPDATE staffing SET state = 'done', updated = ? WHERE task = ?", (now, key))
-                # A spawn order not yet handed out starts nothing once a session has read the post.
-                if spawn_ids:
-                    db.execute(f"UPDATE deliveries SET mode = 'fyi' WHERE outcome IS NULL AND post IN (SELECT seq FROM"
-                               f" posts WHERE from_node = ? AND kind = 'system' AND id IN ({','.join('?' * len(spawn_ids))}))",
-                               (node, *spawn_ids))
-                continue
-            if route == "cloud":
-                # A spawner that connects later, such as a cloud box coming back, takes a request still waiting.
-                post = self._human_post(db, seq[0])
-                if (post["created"] >= now - STAFF_WINDOW_SECONDS
-                        and (spawner := self._next_spawner(db, now, tried, self._refusers(db, node, tried, spawn_ids)))):
-                    spawner_node, harness = spawner
-                    route = self._order_spawn(db, post, spawner_node, harness, tried)
-                    db.execute("UPDATE staffing SET route = ?, state = 'node', updated = ?, tried = ? WHERE task = ?",
-                               (route, now, " ".join([*tried, spawner_node]), key))
-                continue
-            spawner_node, _, address = route.partition("/")
-            outcome = db.execute("SELECT d.outcome FROM deliveries d JOIN posts p ON p.seq = d.post WHERE p.kind = 'system'"
-                                 " AND p.from_node = ? AND p.id = ? AND d.to_node = ? AND d.to_address = ?",
-                                 (node, spawn_ids[-1], spawner_node, address)).fetchone()
-            refused = outcome is not None and outcome[0] == "refused"
-            if refused or updated < now - SPAWN_FALLBACK_SECONDS:
-                why = f"{route} {'refused the spawn' if refused else 'started no session that acked in time'}"
-                # An order its spawner never took starts nothing once the request has moved on.
-                db.execute("UPDATE deliveries SET mode = 'fyi' WHERE outcome IS NULL AND post IN"
-                           " (SELECT seq FROM posts WHERE from_node = ? AND kind = 'system' AND id = ?)",
-                           (node, spawn_ids[-1]))
-                spawner = self._next_spawner(db, now, tried, self._refusers(db, node, tried, spawn_ids))
-                if spawner:
-                    post = self._human_post(db, seq[0])
-                    next_node, harness = spawner
-                    next_route = self._order_spawn(db, post, next_node, harness, tried)
-                    db.execute("UPDATE staffing SET route = ?, detail = ?, updated = ?, tried = ? WHERE task = ?",
-                               (next_route, why, now, " ".join([*tried, next_node]), key))
-                else:
-                    db.execute("UPDATE staffing SET route = 'cloud', state = 'cloud', detail = ?, updated = ? WHERE task = ?",
-                               (why, now, key))
-
-    def spawner_activity(self, node: str) -> dict:
-        """Whether this spawner has work (a busy session or a spawn order in flight) and whether a request waits for it."""
-        now = time.time()
-        with self.lock, self._db() as db:
-            busy = db.execute("SELECT 1 FROM sessions s JOIN nodes n ON n.node = s.node WHERE s.node = ?"
-                              " AND s.status = 'busy' AND s.updated >= ? AND n.seen >= ?",
-                              (node, now - LEASE_SECONDS, now - LEASE_SECONDS)).fetchone() is not None
-            busy = busy or db.execute("SELECT 1 FROM staffing WHERE state = 'node' AND route LIKE ?",
-                                      (f"{node}/%",)).fetchone() is not None
-            wanted = any(node not in tried.split() or len(tried.split()) < SPAWN_ATTEMPTS for (tried,) in db.execute(
-                "SELECT tried FROM staffing WHERE state = 'cloud' AND created >= ?", (now - STAFF_WINDOW_SECONDS,)))
-        return {"busy": busy, "wanted": wanted}
-
-    def pause_spawner(self, node: str) -> bool:
-        """Stop offering this spawner unless it has work; True when it is paused and its machine can stop."""
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            now = time.time()
-            if (db.execute("SELECT 1 FROM sessions WHERE node = ? AND status = 'busy' AND updated >= ?",
-                           (node, now - LEASE_SECONDS)).fetchone()
-                    or db.execute("SELECT 1 FROM staffing WHERE state = 'node' AND route LIKE ?", (f"{node}/%",)).fetchone()):
-                return False
-            self.paused_spawners.add(node)
-            db.execute("DELETE FROM spawners WHERE node = ?", (node,))
-        return True
-
-    def resume_spawner(self, node: str) -> None:
-        """Take this spawner's offer again from its next publication."""
-        with self.lock:
-            self.paused_spawners.discard(node)
-
-    def git_identity(self, exclude: str) -> dict | None:
-        """The identity reported by the highest-priority spawner other than `exclude`: the human's own machine."""
-        with self.lock, self._db() as db:
-            row = db.execute("SELECT name, email FROM git_identities WHERE node != ? ORDER BY priority DESC, updated DESC",
-                             (exclude,)).fetchone()
-        return {"name": row[0], "email": row[1]} if row else None
-
-    def node_revision(self, node: str) -> tuple[str | None, float | None]:
-        """The commit this node's checkout was at when it last published and when that was; (None, None) if it never said."""
-        with self.lock, self._db() as db:
-            row = db.execute("SELECT revision, updated FROM node_revisions WHERE node = ?", (node,)).fetchone()
-        return (row[0], row[1]) if row else (None, None)
-
-    def node_seen(self, node: str) -> float | None:
-        """When this node last published or polled, or None if it never did."""
-        with self.lock, self._db() as db:
-            row = db.execute("SELECT seen FROM nodes WHERE node = ?", (node,)).fetchone()
-        return row[0] if row else None
-
-    # ── acknowledgments ──────────────────────────────────────────────────────────────────────────────
-
-    def acknowledge(self, node: str, actor: object, msg_id: object) -> dict:
-        """A session says it has read a message it received; a repeat changes nothing."""
-        if not isinstance(msg_id, str) or not MESSAGE_ID.fullmatch(msg_id):
-            raise HubError(400, "message_id is the 32-hex id the message arrived with")
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            route = self._actor(db, node, actor)
-            # A session acks what it received, or any post of a channel it joined (one started for that post).
-            row = db.execute("SELECT p.seq FROM posts p WHERE p.id = ? AND p.kind IS NOT 'system' AND ("
-                             "EXISTS (SELECT 1 FROM deliveries d WHERE d.post = p.seq AND d.to_node = ?"
-                             " AND d.to_address = ?) OR EXISTS (SELECT 1 FROM members m WHERE m.topic = p.topic"
-                             " AND p.target LIKE '#%' AND m.node = ? AND m.address = ?)) ORDER BY p.seq DESC LIMIT 1",
-                             (msg_id, node, actor, node, actor)).fetchone()
-            if row is None:
-                raise HubError(404, "no message with this id reached you or a channel you joined")
-            db.execute("INSERT OR IGNORE INTO post_acks VALUES (?, ?, ?, ?)", (row[0], node, actor, time.time()))
-            return {"id": msg_id, "acked_by": route, "acks": self._acks(db, [row[0]]).get(row[0], [])}
-
-    @staticmethod
-    def _acks(db, seqs: list[int]) -> dict[int, list[str]]:
-        """Who acked each of these posts, in ack order."""
-        if not seqs:
-            return {}
-        acks: dict[int, list[str]] = {}
-        for seq, route in db.execute(f"SELECT post, node || '/' || address FROM post_acks WHERE post IN"
-                                     f" ({','.join('?' * len(seqs))}) ORDER BY at", seqs):
-            acks.setdefault(seq, []).append(route)
-        return acks
 
     def directory(self) -> list[dict]:
         """Every published session, with independent bridge and publication timestamps."""
@@ -649,75 +351,38 @@ class Hub:
     def _published(self, db, node: str, address: str) -> bool:
         return db.execute("SELECT 1 FROM sessions WHERE node = ? AND address = ?", (node, address)).fetchone() is not None
 
-    def _recipients(self, db, target: str, from_node: str, sender: str) -> list[tuple[str, str]]:
-        """Where a message goes: one session, a named one, or every member of a topic but the sender."""
-        if target.startswith("#"):
-            return [(n, a) for n, a, _ in self._members(db, target[1:]) if (n, a) != (from_node, sender)]
+    def _recipient(self, db, target: str) -> tuple[str, str]:
+        """Where a message goes: one published session, by its route or by the @name it chose."""
         if target.startswith("@"):
             row = db.execute("SELECT node, address FROM sessions WHERE name = ?", (target[1:],)).fetchone()
             if row is None:
                 raise HubError(404, f"no published session is named {target}")
-            return [row]
+            return row
         node, address = split_address(target)
         if not self._published(db, node, address):
             raise HubError(404, f"{target} is not a published session")
-        return [(node, address)]
+        return node, address
 
-    def _members(self, db, topic: str) -> list[tuple[str, str, bool]]:
-        """A channel's members whose session is still published, with whether each works there.
+    @staticmethod
+    def _bridge_recipient(db, target: str) -> tuple[str, str]:
+        """Where a request goes: the bridge of a node that holds a token on this relay."""
+        if not NODE.fullmatch(target):
+            raise HubError(400, f"a request goes to a node name, not {target!r}")
+        if db.execute("SELECT 1 FROM tokens WHERE node = ?", (target,)).fetchone() is None:
+            raise HubError(404, f"no node is called {target}")
+        return target, BRIDGE
 
-        The human's mailbox always counts as working: it receives every post.
-        """
-        rows = db.execute("SELECT m.node, m.address, m.work FROM members m WHERE m.topic = ? AND (m.address = 'user'"
-                          " OR EXISTS (SELECT 1 FROM sessions s WHERE s.node = m.node AND s.address = m.address))"
-                          " ORDER BY m.joined", (topic,)).fetchall()
-        return [(n, a, bool(w) or a == "user") for n, a, w in rows]
-
-    def _modes(self, db, target: str, recipients: list[tuple[str, str]], mode: str | None) -> list[tuple]:
-        """Deliveries for a post: a channel wakes its working members and only informs its watchers."""
-        if not target.startswith("#") or mode == "fyi":
-            return [(n, a, mode) for n, a in recipients]
-        working = {(n, a) for n, a, w in self._members(db, target[1:]) if w}
-        return [(n, a, mode if (n, a) in working else "fyi") for n, a in recipients]
-
-    def _receipt(self, db, seq: int, msg_id: str, duplicate: bool) -> dict:
+    @staticmethod
+    def _receipt(db, seq: int, msg_id: str, duplicate: bool) -> dict:
         rows = db.execute("SELECT delivery, to_node, to_address, outcome FROM deliveries WHERE post = ? "
                           "ORDER BY rowid", (seq,)).fetchall()
-        return {"id": msg_id, "duplicate": duplicate,
+        timing = db.execute("SELECT timing FROM posts WHERE seq = ?", (seq,)).fetchone()[0]
+        # Echoing `when` tells the sender this relay carries it.
+        return {"id": msg_id, "duplicate": duplicate, **({"when": timing} if timing == "idle" else {}),
                 "recipients": [{"to": f"{n}/{a}", "delivery": d, "status": o or "stored"} for d, n, a, o in rows]}
 
-    def _available(self, db, route: str, now: float) -> bool:
-        node, _, address = route.partition("/")
-        lease = db.execute("SELECT n.seen, s.updated FROM sessions s JOIN nodes n ON n.node = s.node "
-                           "WHERE s.node = ? AND s.address = ?", (node, address)).fetchone()
-        return lease is not None and _online(*lease, now)
-
-    def _resolve(self, db, who: str) -> str | None:
-        """A full route for @name or a route, if that session is published; otherwise None."""
-        if who.startswith("@"):
-            row = db.execute("SELECT node, address FROM sessions WHERE name = ?", (who[1:],)).fetchone()
-            return f"{row[0]}/{row[1]}" if row else None
-        node, _, address = who.partition("/")
-        return who if self._published(db, node, address) else None
-
-    def _insert(self, db, node: str, msg_id: str, digest: str, target: str, sender: str, topic: str | None,
-                reply: str, mode: str, text: str, deliveries, kind: str | None = None,
-                attachments: list[dict] | None = None) -> int:
-        """One post and its deliveries; `deliveries` is (node, address, mode) per recipient, mode None for the post's.
-
-        `kind="system"` marks an instruction the hub itself issued (a spawn order): it is delivered
-        like any post but is never shown as something the human or an agent wrote.
-        """
-        seq = db.execute("INSERT INTO posts (from_node, id, digest, target, sender, topic, reply, mode, text, created,"
-                         " kind, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                         (node, msg_id, digest, target, sender, topic, reply, mode, text, time.time(), kind,
-                          json.dumps(attachments) if attachments else None)).lastrowid
-        db.executemany("INSERT INTO deliveries (delivery, post, to_node, to_address, mode) VALUES (?, ?, ?, ?, ?)",
-                       [(secrets.token_hex(16), seq, n, a, m) for n, a, m in deliveries])
-        return seq
-
-    def send(self, node: str, message: dict, *, join_sender: bool = False, require_online: bool = False) -> dict:
-        """Store a post and one delivery per recipient; a retry of the same post returns its first receipt."""
+    def send(self, node: str, message: dict) -> dict:
+        """Store a post and its delivery; a retry of the same post returns its first receipt."""
         msg_id, sender, text = message.get("id"), message.get("from"), message.get("text")
         if not isinstance(msg_id, str) or not MESSAGE_ID.fullmatch(msg_id):
             raise HubError(400, "id must be 32 lowercase hex characters, chosen by the sender")
@@ -728,21 +393,29 @@ class Hub:
         if not isinstance(text, str) or (not text and not attached) or len(text) > MAX_TEXT:
             raise HubError(400, f"text must be a string of at most {MAX_TEXT} characters, non-empty unless an image is attached")
         reply = message.get("reply", "expected")
-        if reply not in ("expected", "none", "inline"):
+        if reply not in REPLIES:
             raise HubError(400, "reply must be expected, none or inline")
         # push wakes the receiver; fyi only files a notice for it to read when it chooses.
         mode = message.get("mode", "push")
         if mode not in MODES:
             raise HubError(400, f"mode must be one of {', '.join(MODES)}")
+        timing = message.get("when", "now")
+        if timing not in WHEN:
+            raise HubError(400, f"when must be one of {', '.join(WHEN)}")
         target = message.get("to")
         if not isinstance(target, str) or not target:
-            raise HubError(400, "to must be NODE/harness:id, @name or #topic")
-        topic = target[1:] if target.startswith("#") else message.get("topic")
-        if topic is not None and (not isinstance(topic, str) or not TOPIC.fullmatch(topic)):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        digest = hashlib.sha256(json.dumps([target, sender, topic, reply, mode, text, *attached]).encode()).hexdigest()
+            raise HubError(400, "to must be NODE/harness:id, @name or user")
+        if target == USER:
+            return self._note(node, msg_id, sender, text, message, bool(attached))
+        if target.startswith(GUEST):
+            return self._guest_reply(node, msg_id, sender, text, target, bool(attached))
+        if mode == "request" and attached:
+            raise HubError(400, "a request carries text only")
+        # `when` joins the digest only when idle, so a `now` post hashes as it always has.
+        fields = [target, sender, reply, mode, text, *attached] + (["when=idle"] if timing == "idle" else [])
+        digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
         with self.lock, self._db() as db:
-            # The lease check and durable claim share one snapshot across server instances.
+            # The duplicate check and the durable claim share one snapshot across server instances.
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT seq, digest FROM posts WHERE from_node = ? AND id = ?",
                                   (node, msg_id)).fetchone()
@@ -754,41 +427,60 @@ class Hub:
             # A sender is this node's own session or the person at its terminal, never another node's agent.
             if not isinstance(sender, str) or (not self._published(db, node, sender) and sender not in ("user", "unknown")):
                 raise HubError(403, "from must be a session this node published, or user/unknown")
-            if join_sender:
-                # A trusted workspace caller creates membership atomically with its first topic post.
-                if not target.startswith("#") or not self._published(db, node, sender):
-                    raise HubError(403, "joining a topic requires a published sender and a topic target")
-                db.execute("INSERT OR IGNORE INTO members (topic, node, address, joined) VALUES (?, ?, ?, ?)", (topic, node, sender, time.time()))
-            recipients = self._recipients(db, target, node, sender)
-            if require_online and not target.startswith("#"):
-                now = time.time()
-                for recipient_node, recipient_address in recipients:
-                    if not self._available(db, f"{recipient_node}/{recipient_address}", now):
-                        raise HubError(409, "Recipient is offline; reconnect the agent before sending a new message.")
-            human = node in self.trusted_humans and sender == "user"
-            if human and reply == "expected" and mode == "push":
-                # Every running member reads a human post; they ack it and agree in the channel who does what.
-                seq = self._insert(db, node, msg_id, digest, target, sender, topic, reply, mode, text,
-                                   self._modes(db, target, recipients, None), attachments=attachments)
-                # A human post brings an archived channel back to the human's list.
-                if target.startswith("#"):
-                    db.execute("DELETE FROM archived_topics WHERE topic = ?", (topic,))
-                if target.startswith("#") and not self._running(db, topic, time.time()):
-                    self._staff(db, self._human_post(db, seq), time.time())
-            elif human:
-                # A human post that asks for nothing (an announcement) informs everyone and wakes nobody.
-                seq = self._insert(db, node, msg_id, digest, target, sender, topic, reply, mode, text,
-                                   [(n, a, "fyi") for n, a in recipients], attachments=attachments)
-            else:
-                seq = self._insert(db, node, msg_id, digest, target, sender, topic, reply, mode, text,
-                                   self._modes(db, target, recipients, None), attachments=attachments)
-            receipt = self._receipt(db, seq, msg_id, False)
-            if topic is not None:
-                # The sender whose post completes a block writes its summary.
-                request = self._pending(db, topic)
-                if request:
-                    receipt["summarize"] = request
-            return receipt
+            to_node, to_address = (self._bridge_recipient(db, target) if mode == "request"
+                                   else self._recipient(db, target))
+            seq = db.execute("INSERT INTO posts (from_node, id, digest, target, sender, reply, mode, text, created,"
+                             " attachments, timing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (node, msg_id, digest, target, sender, reply, mode, text, time.time(),
+                              json.dumps(attachments) if attachments else None, timing)).lastrowid
+            db.execute("INSERT INTO deliveries (delivery, post, to_node, to_address) VALUES (?, ?, ?, ?)",
+                       (secrets.token_hex(16), seq, to_node, to_address))
+            return self._receipt(db, seq, msg_id, False)
+
+    def _note(self, node: str, msg_id: str, sender, text: str, message: dict, attached: bool) -> dict:
+        """File a message to the person; a retry of the same note returns its first receipt."""
+        if attached:
+            raise HubError(400, "a message to user carries text only")
+        tags = message.get("tags") or []
+        if (not isinstance(tags, list) or len(tags) > TAGS_PER_NOTE
+                or not all(isinstance(t, str) and TAG.fullmatch(t) for t in tags)):
+            raise HubError(400, f"tags is a list of at most {TAGS_PER_NOTE} lowercase words (letters, digits, dashes)")
+        name = message.get("name") or ""
+        if not isinstance(name, str) or len(name) > NAME_LIMIT:
+            raise HubError(400, f"name is a string of at most {NAME_LIMIT} characters")
+        unique = list(dict.fromkeys(tags))
+        digest = hashlib.sha256(json.dumps([USER, sender, name, text, *unique]).encode()).hexdigest()
+        with self.lock, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT digest FROM notes WHERE from_node = ? AND id = ?", (node, msg_id)).fetchone()
+            if existing and existing[0] != digest:
+                raise HubError(409, "this id was already used for a different message; send it under a new id")
+            if not existing:
+                if not isinstance(sender, str) or (not self._published(db, node, sender) and sender not in ("user", "unknown")):
+                    raise HubError(403, "from must be a session this node published, or user/unknown")
+                db.execute("INSERT INTO notes (from_node, id, digest, sender, name, text, tags, created)"
+                           " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (node, msg_id, digest, sender, name, text, json.dumps(unique), time.time()))
+            return {"id": msg_id, "duplicate": bool(existing), "recipients": [{"to": USER, "status": "stored"}]}
+
+    def notes(self, after: int = 0, tags: list[str] = (), limit: int = NOTES_LIMIT) -> dict:
+        """Notes after `after`, oldest first, at most `limit`; `tags` keeps notes carrying any of them.
+
+        `last` is the newest note's seq overall, so a reader's cursor can move past notes its filter skipped.
+        """
+        if not all(TAG.fullmatch(t) for t in tags):
+            raise HubError(400, "a tag is lowercase letters, digits and dashes")
+        limit = max(1, min(limit, NOTES_LIMIT))
+        tag_filter = (f" AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value IN ({', '.join('?' * len(tags))}))"
+                      if tags else "")
+        with self._db() as db:
+            rows = db.execute("SELECT seq, id, from_node, sender, name, text, tags, created FROM notes"
+                              f" WHERE seq > ?{tag_filter} ORDER BY seq LIMIT ?", (max(0, after), *tags, limit)).fetchall()
+            last = db.execute("SELECT MAX(seq) FROM notes").fetchone()[0] or 0
+        return {"messages": [{"seq": seq, "id": ident, "from": f"{from_node}/{sender}", "name": name, "text": text,
+                              "tags": json.loads(tag_list), "created": created}
+                             for seq, ident, from_node, sender, name, text, tag_list, created in rows],
+                "last": last}
 
     def _attachments(self, db, ids: list[str]) -> list[dict] | None:
         """The metadata of the attached images, in the order given; an unknown id refuses the message."""
@@ -832,73 +524,6 @@ class Hub:
             return []
         return rows if isinstance(rows, list) else []
 
-    @staticmethod
-    def _reported(item) -> tuple:
-        """Validate one reported message; the values a post and its settled delivery need."""
-        if not isinstance(item, dict):
-            raise HubError(400, "each reported message is an object")
-        msg_id, sender, target, topic = item.get("id"), item.get("from"), item.get("to"), item.get("topic")
-        text, at, outcome = item.get("text"), item.get("at"), item.get("outcome")
-        reply, mode = item.get("reply", "expected"), item.get("mode", "push")
-        if not isinstance(msg_id, str) or not MESSAGE_ID.fullmatch(msg_id):
-            raise HubError(400, "id must be 32 lowercase hex characters")
-        # The human at the node's terminal may be either end: a prompt typed into one of its sessions, or
-        # the reply that session gave there.
-        agent = {end: isinstance(end, str) and LOCAL_AGENT.fullmatch(end) is not None for end in (sender, target)}
-        if not (agent[target] and (sender == "user" or agent[sender])) and not (agent[sender] and target == "user"):
-            raise HubError(403, "a node reports only messages between its own agents (harness:id), "
-                                "or between the human at its terminal and one of them")
-        if topic is not None and (not isinstance(topic, str) or not TOPIC.fullmatch(topic)):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        if not isinstance(text, str) or not text or len(text) > MAX_TEXT:
-            raise HubError(400, f"text must be a non-empty string of at most {MAX_TEXT} characters")
-        try:
-            text.encode("utf-8")
-        except UnicodeError:
-            raise HubError(400, "text must be valid Unicode") from None
-        if reply not in ("expected", "none", "inline") or mode not in MODES or outcome not in OUTCOMES:
-            raise HubError(400, "reply, mode or outcome is not a known value")
-        if type(at) not in (int, float) or not 0 < at < 32_503_680_000:
-            raise HubError(400, "at is the original send time in epoch seconds")
-        return msg_id, sender, target, topic, text, float(at), outcome, reply, mode
-
-    def report(self, node: str, items) -> dict:
-        """Record messages this node already delivered between its own agents, as history only.
-
-        Each becomes a post with its original id, time and target, and one delivery whose outcome
-        is already set, so no inbox ever hands it out again. A retry is a duplicate; the same id
-        with other content is a conflict and changes nothing; an invalid item is refused alone.
-        """
-        if not isinstance(items, list) or not 1 <= len(items) <= REPORT_BATCH:
-            raise HubError(400, f"report between 1 and {REPORT_BATCH} messages")
-        results = []
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            for item in items:
-                try:
-                    msg_id, sender, target, topic, text, at, outcome, reply, mode = self._reported(item)
-                except HubError as error:
-                    ident = item.get("id") if isinstance(item, dict) and isinstance(item.get("id"), str) else None
-                    results.append({"id": ident, "status": "refused", "error": str(error)})
-                    continue
-                # The original time and outcome are part of the record: a changed observation is a conflict.
-                digest = hashlib.sha256(json.dumps(["reported", target, sender, topic, reply, mode, text, at,
-                                                    outcome]).encode()).hexdigest()
-                existing = db.execute("SELECT digest FROM posts WHERE from_node = ? AND id = ?",
-                                      (node, msg_id)).fetchone()
-                if existing:
-                    results.append({"id": msg_id, "status": "duplicate" if existing[0] == digest else "conflict"})
-                    continue
-                seq = db.execute("INSERT INTO posts (from_node, id, digest, target, sender, topic, reply, mode, text,"
-                                 " created, reported) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                                 (node, msg_id, digest, f"{node}/{target}", sender, topic, reply, mode, text,
-                                  at)).lastrowid
-                db.execute("INSERT INTO deliveries (delivery, post, to_node, to_address, taken, outcome, outcome_at)"
-                           " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (secrets.token_hex(16), seq, node, target, at, outcome, at))
-                results.append({"id": msg_id, "status": "recorded"})
-        return {"results": results}
-
     def inbox(self, node: str, wait: float) -> list[dict]:
         """Deliveries for this node without an outcome yet, waiting up to `wait` seconds for one.
 
@@ -909,11 +534,8 @@ class Hub:
         while True:
             with self.lock, self._db() as db:
                 self._seen(db, node)
-                rows = db.execute(
-                    "SELECT d.delivery, p.id, d.to_address, p.from_node, p.sender, p.topic, p.reply,"
-                    " COALESCE(d.mode, p.mode), p.text, p.created, p.kind, p.attachments"
-                    " FROM deliveries d JOIN posts p ON p.seq = d.post"
-                    " WHERE d.to_node = ? AND d.outcome IS NULL ORDER BY d.post LIMIT 50", (node,)).fetchall()
+                rows = db.execute(f"{PENDING} WHERE d.to_node = ? AND d.outcome IS NULL ORDER BY d.post LIMIT 50",
+                                  (node,)).fetchall()
                 if rows:
                     db.executemany("UPDATE deliveries SET taken = ? WHERE delivery = ?",
                                    [(time.time(), r[0]) for r in rows])
@@ -923,24 +545,40 @@ class Hub:
 
     @classmethod
     def _handed(cls, row) -> dict:
-        """One inbox item; an instruction the hub issued is labelled as such, never as the human's or an agent's."""
-        d, i, a, fn, s, t, r, m, x, c, post_kind, attachments = row
-        return {"delivery": d, "id": i, "to": a, "from": f"{fn}/{s}", "topic": t, "reply": r, "mode": m,
-                "text": x, "created": c, **({"system": True} if post_kind == "system" else {}),
-                **({"attachments": cls._parsed(attachments)} if attachments else {})}
+        d, i, a, fn, s, r, m, x, c, attachments, timing, label = row
+        # A guest is named by its share alone: it has no node and no session of its own.
+        guest = {"kind": "guest", "label": label or ""} if fn == "" else {}
+        return {"delivery": d, "id": i, "to": a, "from": s if fn == "" else f"{fn}/{s}", "reply": r, "mode": m,
+                "text": x, "created": c, **({"attachments": cls._parsed(attachments)} if attachments else {}),
+                **({"when": timing} if timing == "idle" else {}), **guest}
 
-    def ack(self, node: str, delivery: str, outcome: str) -> dict:
-        """Record the outcome of one of this node's deliveries; the first outcome reported stands."""
+    def ack(self, node: str, delivery: str, outcome: str, result=None) -> dict:
+        """Record the outcome of one of this node's deliveries; the first final outcome reported stands.
+
+        `held` is recorded only on a delivery without an outcome, and a final outcome replaces it.
+        `result` is a JSON object answering a request, kept with the outcome it came with.
+        """
         if outcome not in OUTCOMES:
             raise HubError(400, f"outcome must be one of {', '.join(OUTCOMES)}")
+        stored = None
+        if result is not None:
+            if not isinstance(result, dict):
+                raise HubError(400, "result is a JSON object")
+            stored = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+            if len(stored) > RESULT_LIMIT:
+                raise HubError(413, f"a result is at most {RESULT_LIMIT} characters of JSON")
         with self.lock, self._db() as db:
-            row = db.execute("SELECT outcome FROM deliveries WHERE delivery = ? AND to_node = ?",
-                             (delivery, node)).fetchone()
+            row = db.execute("SELECT d.outcome, p.mode FROM deliveries d JOIN posts p ON p.seq = d.post"
+                             " WHERE d.delivery = ? AND d.to_node = ?", (delivery, node)).fetchone()
             if row is None:
                 raise HubError(404, "no such delivery for this node")
-            db.execute("UPDATE deliveries SET outcome = ?, outcome_at = ? WHERE delivery = ? AND outcome IS NULL",
-                       (outcome, time.time(), delivery))
-        return {"delivery": delivery, "outcome": row[0] or outcome}
+            if stored is not None and row[1] != "request":
+                raise HubError(400, "only a request is answered with a result")
+            db.execute("UPDATE deliveries SET outcome = ?, outcome_at = ?, result = COALESCE(?, result)"
+                       " WHERE delivery = ? AND (outcome IS NULL OR (outcome = 'held' AND ? != 'held'))",
+                       (outcome, time.time(), stored, delivery, outcome))
+            current = db.execute("SELECT outcome FROM deliveries WHERE delivery = ?", (delivery,)).fetchone()[0]
+        return {"delivery": delivery, "outcome": current}
 
     def status(self, node: str, msg_id: str) -> dict:
         """The outcome per recipient of a message this node sent; other nodes cannot read it."""
@@ -948,236 +586,224 @@ class Hub:
             post = db.execute("SELECT seq FROM posts WHERE from_node = ? AND id = ?", (node, msg_id)).fetchone()
             if post is None:
                 raise HubError(404, "no such message from this node")
-            rows = db.execute("SELECT delivery, to_node, to_address, outcome, outcome_at FROM deliveries"
+            rows = db.execute("SELECT delivery, to_node, to_address, outcome, outcome_at, result FROM deliveries"
                               " WHERE post = ? ORDER BY rowid", (post[0],)).fetchall()
         return {"id": msg_id, "recipients": [{"to": f"{n}/{a}", "delivery": d, "outcome": o or "stored",
-                                              "outcome_at": at} for d, n, a, o, at in rows]}
+                                              "outcome_at": at, **({"result": json.loads(r)} if r else {})}
+                                             for d, n, a, o, at, r in rows]}
 
-    def join(self, node: str, topic: str, address: str, work: bool | None = None) -> dict:
-        """Add one of this node's sessions to a topic; only that node can add its own sessions.
+    # --- shares: a guest link to one session -------------------------------------------------------
 
-        `work=True` makes it the session's work channel (its previous one is watched from then on),
-        `work=False` only watches, and None works there when the session works nowhere yet.
-        """
-        if not TOPIC.fullmatch(topic):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if not self._published(db, node, address):
-                raise HubError(403, "only a session this node published can join")
-            db.execute("INSERT OR IGNORE INTO members (topic, node, address, joined) VALUES (?, ?, ?, ?)",
-                       (topic, node, address, time.time()))
-            elsewhere = db.execute("SELECT topic FROM members WHERE node = ? AND address = ? AND work = 1"
-                                   " AND topic != ?", (node, address, topic)).fetchone()
-            if work or (work is None and elsewhere is None):
-                db.execute("UPDATE members SET work = (topic = ?) WHERE node = ? AND address = ?", (topic, node, address))
-            elif work is False:
-                db.execute("UPDATE members SET work = 0 WHERE topic = ? AND node = ? AND address = ?",
-                           (topic, node, address))
-            working = db.execute("SELECT work FROM members WHERE topic = ? AND node = ? AND address = ?",
-                                 (topic, node, address)).fetchone()[0]
-        return {"topic": topic, "member": f"{node}/{address}", "work": bool(working)}
+    @staticmethod
+    def _file_note(db, node: str, sender: str, name: str, text: str) -> None:
+        """A note the relay itself files for the person, tagged `share`."""
+        ident = secrets.token_hex(16)
+        digest = hashlib.sha256(json.dumps([USER, sender, name, text, SHARE_TAG]).encode()).hexdigest()
+        db.execute("INSERT INTO notes (from_node, id, digest, sender, name, text, tags, created)"
+                   " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (node, ident, digest, sender, name, text, json.dumps([SHARE_TAG]), time.time()))
 
-    def archive(self, topic: str, archived: bool) -> dict:
-        """Hide a channel from the human's list, or bring it back; agents still list and read it."""
-        if not TOPIC.fullmatch(topic):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        with self.lock, self._db() as db:
-            if archived:
-                db.execute("INSERT OR REPLACE INTO archived_topics VALUES (?, ?)", (topic, time.time()))
-            else:
-                db.execute("DELETE FROM archived_topics WHERE topic = ?", (topic,))
-        return {"topic": topic, "archived": archived}
-
-    def stop(self, from_node: str, route: str) -> dict:
-        """Order the bridge of `route`'s machine to end that session; returns the order's id.
-
-        The order is a system post addressed to `stop:<address>` on that machine, so only its
-        bridge acts on it and it never shows as a message anyone wrote.
-        """
-        node, address = split_address(route)
-        if address == "user":
-            raise HubError(400, "only an agent session can be stopped")
-        msg_id = secrets.token_hex(16)
-        target = f"{node}/stop:{address}"
-        with self.lock, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if not self._available(db, route, time.time()):
-                raise HubError(409, "This agent is offline; its machine cannot receive a stop order.")
-            digest = hashlib.sha256(json.dumps(["stop", target, msg_id]).encode()).hexdigest()
-            self._insert(db, from_node, msg_id, digest, target, "user", None, "none", "push",
-                         f"Stop {address}", [(node, f"stop:{address}", None)], kind="system")
-        return {"id": msg_id, "to": route}
-
-    def stop_outcome(self, from_node: str, msg_id: str) -> str | None:
-        """The bridge's outcome for a stop order, or None while it has not reported one."""
-        with self._db() as db:
-            row = db.execute("SELECT d.outcome FROM deliveries d JOIN posts p ON p.seq = d.post WHERE p.from_node = ?"
-                             " AND p.id = ? AND p.kind = 'system'", (from_node, msg_id)).fetchone()
+    @staticmethod
+    def _session_state(db, node: str, address: str) -> dict | None:
+        """The published session's title, name, status and whether its bridge holds it online; None if unpublished."""
+        row = db.execute("SELECT name, title, status, updated FROM sessions WHERE node = ? AND address = ?",
+                         (node, address)).fetchone()
         if row is None:
-            raise HubError(404, "no such stop order")
-        return row[0]
+            return None
+        seen = db.execute("SELECT seen FROM nodes WHERE node = ?", (node,)).fetchone()
+        return {"name": row[0], "title": row[1] or "", "status": row[2] or "",
+                "online": _online(seen[0] if seen else 0.0, row[3], time.time())}
 
-    def leave(self, node: str, topic: str, address: str) -> dict:
+    def create_share(self, node: str, address, label="guest", ttl=SHARE_TTL, transcript=False) -> dict:
+        """A guest link bound to one session this node published and holds online; the secret is returned once.
+
+        `transcript` also lets the guest read and search that session's archived transcript, and nothing else.
+        """
+        if not isinstance(address, str) or not address:
+            raise HubError(400, "address is the session to share, harness:id or NODE/harness:id")
+        local = address
+        if "/" in address:
+            owner, local = split_address(address)
+            if owner != node:
+                raise HubError(403, f"{address} is another node's session; share it from that machine")
+        if ":" not in local:
+            raise HubError(400, f"a session address is harness:id, not {address!r}")
+        if not isinstance(label, str) or not label.strip() or len(label) > LABEL_LIMIT \
+                or any(ord(char) < 32 or ord(char) == 127 for char in label):
+            raise HubError(400, f"label is a name of at most {LABEL_LIMIT} printable characters")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not SHARE_TTL_MIN <= ttl <= SHARE_TTL_MAX:
+            raise HubError(400, f"ttl is a whole number of seconds from {SHARE_TTL_MIN} to {SHARE_TTL_MAX}")
+        if not isinstance(transcript, bool):
+            raise HubError(400, "transcript is true or false")
+        label = label.strip()
+        ident, secret, now = secrets.token_hex(8), secrets.token_urlsafe(32), time.time()
         with self.lock, self._db() as db:
-            removed = db.execute("DELETE FROM members WHERE topic = ? AND node = ? AND address = ?",
-                                 (topic, node, address)).rowcount
-        return {"topic": topic, "member": f"{node}/{address}", "removed": bool(removed)}
+            db.execute("BEGIN IMMEDIATE")
+            state = self._session_state(db, node, local)
+            if state is None or not state["online"]:
+                raise HubError(409, f"{node}/{local} is not reachable through the relay: its machine's bridge must"
+                                    " be running (`one-conv live serve`)")
+            stale = [row[0] for row in db.execute("SELECT id FROM shares WHERE expires < ?", (now - SHARE_KEEP,))]
+            db.executemany("DELETE FROM share_messages WHERE share = ?", [(s,) for s in stale])
+            db.executemany("DELETE FROM shares WHERE id = ?", [(s,) for s in stale])
+            db.execute("INSERT INTO shares (id, hash, node, address, label, created, expires, transcript)"
+                       " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (ident, _hash(secret), node, local, label, now, now + ttl,
+                                                          int(transcript)))
+            until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now + ttl))
+            scope = " with transcript" if transcript else ""
+            self._file_note(db, node, local, label,
+                            f"Shared {node}/{local}{scope} with {label} until {until} (share {ident}). "
+                            f"Revoke it with `one-conv live share --revoke {ident} --yes`.")
+        return {"id": ident, "secret": secret, "address": f"{node}/{local}", "label": label,
+                "expires": now + ttl, "path": f"/s/{ident}", "transcript": transcript}
 
-    def topics(self) -> list[dict]:
-        """Each channel: its current members, how many run now, and every session that posted in it."""
+    def list_shares(self, node: str) -> dict:
+        """This node's shares, newest first, with their state and how many messages each guest sent."""
         now = time.time()
         with self._db() as db:
-            members = db.execute("SELECT m.topic, m.node, m.address, m.work FROM members m WHERE m.address = 'user' OR"
-                                 " EXISTS (SELECT 1 FROM sessions s WHERE s.node = m.node AND s.address = m.address)"
-                                 " ORDER BY m.topic, m.joined").fetchall()
-            archived = {topic for (topic,) in db.execute("SELECT topic FROM archived_topics")}
-            last = dict(db.execute("SELECT topic, MAX(created) FROM posts WHERE topic IS NOT NULL GROUP BY topic"))
-            authors = db.execute("SELECT topic, from_node || '/' || sender, MAX(created) FROM posts WHERE topic IS NOT NULL"
-                                 " AND sender != 'user' AND IFNULL(kind, '') != 'system' GROUP BY topic, from_node, sender"
-                                 " ORDER BY topic, MAX(created) DESC").fetchall()
-            running = {route for route in {f"{n}/{a}" for _, n, a, _ in members if a != "user"}
-                       if self._available(db, route, now)}
-        listing: dict[str, dict] = {}
+            rows = db.execute("SELECT s.id, s.address, s.label, s.created, s.expires, s.revoked, s.first_used,"
+                              " s.transcript, (SELECT COUNT(*) FROM share_messages m WHERE m.share = s.id AND m.side = 'guest')"
+                              " FROM shares s WHERE s.node = ? ORDER BY s.created DESC", (node,)).fetchall()
+        return {"shares": [{"id": i, "address": f"{node}/{a}", "label": label, "created": c, "expires": e,
+                            "revoked": r, "first_used": used, "guest_messages": count, "transcript": bool(t),
+                            "state": "revoked" if r is not None else ("expired" if e < now else "active")}
+                           for i, a, label, c, e, r, used, t, count in rows]}
 
-        def entry(topic):
-            return listing.setdefault(topic, {"topic": topic, "members": [], "working": [], "running": 0,
-                                              "participants": [], "last": last.get(topic),
-                                              "archived": topic in archived})
-        for topic, node, address, work in members:
-            route = f"{node}/{address}"
-            entry(topic)["members"].append(route)
-            if work and address != "user":
-                entry(topic)["working"].append(route)
-                # Running counts the sessions that work here; watchers are not woken by its posts.
-                entry(topic)["running"] += route in running
-        for topic, route, _ in authors:
-            entry(topic)["participants"].append(route)
-        # A topic whose members all left, or that only reported history names, is still readable.
-        for topic in sorted(set(last) - set(listing)):
-            entry(topic)
-        return list(listing.values())
+    def revoke_share(self, node: str, ident: str) -> dict:
+        """End one of this node's shares at once; its page then says the link is no longer active."""
+        with self.lock, self._db() as db:
+            changed = db.execute("UPDATE shares SET revoked = COALESCE(revoked, ?) WHERE id = ? AND node = ?",
+                                 (time.time(), ident, node)).rowcount
+        if not changed:
+            raise HubError(404, f"no share {ident} made by this node")
+        return {"id": ident, "revoked": True}
 
-    def _actor(self, db, node: str, address: object) -> str:
-        """An agent acting for itself (an ack) is a session this node published; the node vouches for it."""
-        if not isinstance(address, str) or not LOCAL_AGENT.fullmatch(address) or not self._published(db, node, address):
-            raise HubError(403, "actor must be a session this node published (harness:id)")
-        return f"{node}/{address}"
+    @staticmethod
+    def _active_share(db, ident: str, secret) -> tuple:
+        """(node, address, label, expires, first_used, transcript) of a share whose secret matches; 404 or 410 otherwise.
 
-    def adopt_trusted_human(self, node: str) -> None:
-        """Trust this node's "user" as the human whose posts wake every running session and get acked."""
-        self.trusted_humans.add(node)
+        An unknown id and a wrong secret answer alike, so a guess learns nothing.
+        """
+        if not SHARE_ID.fullmatch(ident) or not isinstance(secret, str) or not secret or len(secret) > MAX_SECRET:
+            raise HubError(404, INACTIVE)
+        row = db.execute("SELECT hash, node, address, label, expires, revoked, first_used, transcript FROM shares"
+                         " WHERE id = ?",
+                         (ident,)).fetchone()
+        # Compared even without a row, so an unknown id takes as long as a wrong secret.
+        if not hmac.compare_digest(row[0] if row else "0" * 64, _hash(secret)) or row is None:
+            raise HubError(404, INACTIVE)
+        if row[5] is not None or row[4] < time.time():
+            raise HubError(410, INACTIVE)
+        return row[1], row[2], row[3], row[4], row[6], bool(row[7])
 
-    # A topic's posts in order, numbered from 0; the hub's own instructions reach their recipient
-    # through its inbox only and nobody wrote them, so they are not part of the history.
-    NUMBERED = ("(SELECT p.*, ROW_NUMBER() OVER (ORDER BY p.seq) - 1 AS pos FROM posts p"
-                " WHERE p.topic = ? AND p.kind IS NOT 'system')")
+    def share_grant(self, ident: str, secret) -> tuple[str, str, bool]:
+        """(node, local address, transcript granted) of an active share whose secret matches."""
+        with self._db() as db:
+            node, address, _, _, _, transcript = self._active_share(db, ident, secret)
+        return node, address, transcript
 
-    def history(self, topic: str, after: int = 0, limit: int = 100, pos: int = 0) -> list[dict]:
-        """A topic's posts, oldest first, after the row whose `cursor` is `after` and from position `pos`.
+    def guest_view(self, ident: str, secret, after: int = 0) -> dict:
+        """The share's label, its session's @name and state, and the exchange after `after`, oldest first.
 
-        The cursor is the hub's own post sequence: client ids are unique only per sending node.
-        A position is the post's number in the topic, the one block summaries are built on.
+        The session's title is part of its content, so it shows only on a share that grants the transcript.
         """
         with self._db() as db:
-            rows = db.execute(f"SELECT seq, id, from_node, sender, target, reply, mode, text, created, reported, pos,"
-                              f" attachments FROM {self.NUMBERED} WHERE seq > ? AND pos >= ? ORDER BY seq LIMIT ?",
-                              (topic, after, pos, max(1, min(limit, 500)))).fetchall()
-            acks = self._acks(db, [row[0] for row in rows])
-        # `to` is the original target: "#topic" for a post to everyone, a route for a tagged direct message.
-        # `acks` lists who read it. Replaying history wakes nobody.
-        return [{"cursor": str(q), "id": i, "from": f"{fn}/{s}", "to": t, "reply": r, "mode": m, "text": x,
-                 "created": c, "reported": bool(rep), "pos": n, **({"acks": acks[q]} if q in acks else {}),
-                 **({"attachments": self._parsed(att)} if att else {})}
-                for q, i, fn, s, t, r, m, x, c, rep, n, att in rows]
+            node, address, label, expires, _, transcript = self._active_share(db, ident, secret)
+            state = self._session_state(db, node, address) or {"name": None, "title": "", "status": "", "online": False}
+            rows = db.execute("SELECT m.seq, m.side, m.text, m.created, d.outcome FROM share_messages m"
+                              " LEFT JOIN deliveries d ON d.post = m.post WHERE m.share = ? AND m.seq > ?"
+                              " ORDER BY m.seq LIMIT ?", (ident, max(0, after), GUEST_PAGE)).fetchall()
+        return {"share": {"label": label, "title": state["title"] if transcript else "", "name": state["name"],
+                          "online": state["online"], "busy": state["status"] in ("busy", "waiting"), "expires": expires,
+                          "transcript": transcript},
+                "messages": [{"seq": seq, "from": side, "text": text, "created": created,
+                              **({"status": outcome or "sent"} if side == "guest" else {})}
+                             for seq, side, text, created, outcome in rows]}
 
-    # Block summaries ------------------------------------------------------------------------
-
-    def _count(self, db, topic: str) -> int:
-        return db.execute("SELECT COUNT(*) FROM posts WHERE topic = ? AND kind IS NOT 'system'", (topic,)).fetchone()[0]
-
-    def _posts_at(self, db, topic: str, lo: int, hi: int) -> list[dict]:
-        rows = db.execute(f"SELECT id, from_node, sender, text, created, pos FROM {self.NUMBERED}"
-                          " WHERE pos >= ? AND pos < ? ORDER BY seq", (topic, lo, hi)).fetchall()
-        return [{"pos": n, "id": i, "from": f"{fn}/{s}", "at": c, "text": x} for i, fn, s, x, c, n in rows]
-
-    def _settled(self, db, topic: str) -> dict[tuple[int, int], dict]:
-        return {(lo, hi): {"block": summary.label(lo, hi), "text": text, "by": author, "at": at}
-                for lo, hi, text, author, at in db.execute(
-                    "SELECT lo, hi, text, author, at FROM topic_summaries WHERE topic = ? ORDER BY lo, hi", (topic,))}
-
-    def _pending(self, db, topic: str) -> dict | None:
-        settled = self._settled(db, topic)
-        todo = summary.pending(self._count(db, topic), settled)
-        if not todo:
-            return None
-        lo, hi = todo[0]
-        return summary.request(topic, lo, hi, {b: r["text"] for b, r in settled.items()},
-                               lambda a, b: self._posts_at(db, topic, a, b), len(todo) - 1)
-
-    def summaries(self, topic: str) -> dict:
-        """A topic's post count, its settled block summaries and the block it waits for next."""
-        if not TOPIC.fullmatch(topic):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        with self._db() as db:
-            return {"topic": topic, "count": self._count(db, topic), "summaries": list(self._settled(db, topic).values()),
-                    "pending": self._pending(db, topic)}
-
-    def summarize(self, node: str, topic: str, block: str, body: dict) -> dict:
-        """Settle one block's summary, written by a session this node published; the first line recorded stays."""
-        if not TOPIC.fullmatch(topic):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        try:
-            lo, hi = summary.parse_block(block)
-            text = summary.check(str(body.get("text") or ""))
-        except summary.SummaryError as error:
-            raise HubError(400, str(error)) from None
+    def guest_send(self, ident: str, secret, text) -> dict:
+        """Route a guest's text to the share's session as a delivery from guest:<id>; refused while it is offline."""
+        if not isinstance(text, str) or not text.strip():
+            raise HubError(400, "text is the message to send")
+        if len(text.encode("utf-8", "surrogatepass")) > GUEST_TEXT:
+            raise HubError(413, f"a message is at most {GUEST_TEXT // 1024} KB")
+        now = time.time()
         with self.lock, self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            author = self._actor(db, node, body.get("by"))
-            settled, result = self._settled(db, topic), {"topic": topic, "block": summary.label(lo, hi)}
-            if (lo, hi) in settled:
-                result.update(settled=False, existing=settled[(lo, hi)]["text"])
-            else:
-                total = self._count(db, topic)
-                if hi > total:
-                    raise HubError(409, f"#{topic} holds {total} post(s); block {block} is not complete yet")
-                if hi - lo > summary.LEAF and not all(half in settled for half in summary.halves(lo, hi)):
-                    raise HubError(409, f"block {block} waits for its halves; summarize them first")
-                db.execute("INSERT INTO topic_summaries VALUES (?, ?, ?, ?, ?, ?)", (topic, lo, hi, text, author, time.time()))
-                result["settled"] = True
-            result["pending"] = self._pending(db, topic)
-        return result
+            node, address, label, _, first_used, _ = self._active_share(db, ident, secret)
+            state = self._session_state(db, node, address)
+            if state is None or not state["online"]:
+                raise HubError(409, "the agent is offline; this message was not sent")
+            recent = db.execute("SELECT COUNT(*) FROM share_messages WHERE share = ? AND side = 'guest' AND created > ?",
+                                (ident, now - GUEST_WINDOW)).fetchone()[0]
+            if recent >= GUEST_RATE:
+                raise HubError(429, f"at most {GUEST_RATE} messages per {GUEST_WINDOW // 60} minutes; wait a little")
+            msg_id, sender = secrets.token_hex(16), f"{GUEST}{ident}"
+            digest = hashlib.sha256(json.dumps([f"{node}/{address}", sender, text]).encode()).hexdigest()
+            seq = db.execute("INSERT INTO posts (from_node, id, digest, target, sender, reply, mode, text, created,"
+                             " attachments, timing) VALUES ('', ?, ?, ?, ?, 'expected', 'push', ?, ?, NULL, 'now')",
+                             (msg_id, digest, f"{node}/{address}", sender, text, now)).lastrowid
+            db.execute("INSERT INTO deliveries (delivery, post, to_node, to_address) VALUES (?, ?, ?, ?)",
+                       (secrets.token_hex(16), seq, node, address))
+            row = db.execute("INSERT INTO share_messages (share, side, from_node, id, digest, text, created, post)"
+                             " VALUES (?, 'guest', '', ?, ?, ?, ?, ?)", (ident, msg_id, digest, text, now, seq)).lastrowid
+            if first_used is None:
+                db.execute("UPDATE shares SET first_used = ? WHERE id = ?", (now, ident))
+                self._file_note(db, node, sender, label,
+                                f"{label} sent a first message through share {ident} to {node}/{address}.")
+        return {"seq": row, "status": "sent"}
 
-    def open_block(self, topic: str, block: str) -> dict:
-        """One block a level down: its halves' summaries, or its posts for a block of the smallest size."""
-        if not TOPIC.fullmatch(topic):
-            raise HubError(400, "a topic is lowercase letters, digits and dashes")
-        try:
-            lo, hi = summary.parse_block(block)
-        except summary.SummaryError as error:
-            raise HubError(400, str(error)) from None
-        with self._db() as db:
-            if lo >= self._count(db, topic):
-                raise HubError(404, f"#{topic} has no post #{lo} yet")
-            settled = {b: r["text"] for b, r in self._settled(db, topic).items()}
-            return {"topic": topic, **summary.opened(lo, hi, settled, lambda a, b: self._posts_at(db, topic, a, b))}
+    def _guest_reply(self, node: str, msg_id: str, sender, text: str, target: str, attached: bool) -> dict:
+        """File the shared session's answer for its guest's page; only that session (or its owner) may answer."""
+        if attached:
+            raise HubError(400, "a message to a guest carries text only")
+        ident = target[len(GUEST):]
+        if not SHARE_ID.fullmatch(ident):
+            raise HubError(400, f"a guest address is guest:<share id>, not {target!r}")
+        digest = hashlib.sha256(json.dumps([target, sender, text]).encode()).hexdigest()
+        receipt = {"id": msg_id, "recipients": [{"to": target, "status": "stored"}]}
+        with self.lock, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT digest FROM share_messages WHERE from_node = ? AND id = ?",
+                                  (node, msg_id)).fetchone()
+            if existing:
+                if existing[0] != digest:
+                    raise HubError(409, "this id was already used for a different message; send it under a new id")
+                return {**receipt, "duplicate": True}
+            row = db.execute("SELECT node, address, expires, revoked FROM shares WHERE id = ?", (ident,)).fetchone()
+            if row is None:
+                raise HubError(404, f"no share {ident}")
+            if row[0] != node or sender not in (row[1], USER):
+                raise HubError(403, f"only the shared session {row[0]}/{row[1]} answers {target}")
+            if row[3] is not None or row[2] < time.time():
+                raise HubError(410, f"share {ident} is no longer active; the guest cannot read new messages")
+            db.execute("INSERT INTO share_messages (share, side, from_node, id, digest, text, created, post)"
+                       " VALUES (?, 'agent', ?, ?, ?, ?, ?, NULL)", (ident, node, msg_id, digest, text, time.time()))
+        return {**receipt, "duplicate": False}
 
 
-def application(hub: Hub):
-    """The hub's HTTP API (JSON over /v1), authenticated by a per-node bearer token."""
+def application(hub: Hub, archive_db: str | None = None):
+    """The relay's HTTP API (JSON over /v1), authenticated by a per-node bearer token.
+
+    With `archive_db`, the conversation archive is served at `one_conv.archive.HUB_ARCHIVE_PATH`
+    under the same node tokens: every node reads every capture and uploads only under its own name.
+    It also serves the transcript of a shared session to a share that grants it; without
+    `archive_db` no share can grant a transcript.
+    """
     from starlette.applications import Starlette
     from starlette.concurrency import run_in_threadpool
     from starlette.requests import Request
-    from starlette.responses import JSONResponse
-    from starlette.routing import Route
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Mount, Route
+    from urllib.parse import quote
+
+    from .hub_board import FILE_LIMIT, file_name, parse_reads
 
     async def handle(request: Request, work):
         try:
             node = await run_in_threadpool(hub.authenticated_node, request)
             body = {}
             if request.method in ("POST", "PUT"):
-                body = json.loads(await bounded_body(request) or b"{}")
+                body = json.loads(await bounded_body(request, MAX_BODY) or b"{}")
                 if not isinstance(body, dict):
                     raise HubError(400, "the request body must be a JSON object")
             return JSONResponse(await run_in_threadpool(work, node, body, request))
@@ -1186,15 +812,15 @@ def application(hub: Hub):
         except ValueError:
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
 
-    async def bounded_body(request) -> bytes:
-        """The request body, refused as soon as it would exceed MAX_BODY, whatever Content-Length says."""
+    async def bounded_body(request, limit: int) -> bytes:
+        """The request body, refused as soon as it would exceed `limit`, whatever Content-Length says."""
         declared = request.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > MAX_BODY:
+        if declared.isdigit() and int(declared) > limit:
             raise HubError(413, "request too large")
         chunks, size = [], 0
         async for chunk in request.stream():
             size += len(chunk)
-            if size > MAX_BODY:
+            if size > limit:
                 raise HubError(413, "request too large")
             chunks.append(chunk)
         return b"".join(chunks)
@@ -1207,9 +833,7 @@ def application(hub: Hub):
 
     async def sessions(request):
         if request.method == "PUT":
-            return await handle(request, lambda node, body, _: {"published": hub.publish(
-                node, body.get("sessions"), body.get("spawn"), body.get("spawn_priority", 0), body.get("git_user"),
-                body.get("revision"))})
+            return await handle(request, lambda node, body, _: {"published": hub.publish(node, body.get("sessions"))})
         return await handle(request, lambda node, body, _: {"sessions": hub.directory()})
 
     async def messages(request):
@@ -1223,39 +847,19 @@ def application(hub: Hub):
 
     async def acks(request):
         return await handle(request, lambda node, body, _: hub.ack(node, str(body.get("delivery")),
-                                                                    str(body.get("outcome"))))
+                                                                    str(body.get("outcome")), body.get("result")))
 
-    async def topics(request):
-        return await handle(request, lambda node, body, _: {"topics": hub.topics()})
-
-    async def membership(request):
-        def work(node, body, req):
-            topic, address = req.path_params["topic"], req.path_params["address"]
-            if req.method == "DELETE":
-                return hub.leave(node, topic, address)
-            work = req.query_params.get("work")
-            return hub.join(node, topic, address, None if work is None else work == "1")
-        return await handle(request, work)
-
-    async def history(request):
-        def work(node, body, req):
-            try:
-                limit = int(req.query_params.get("limit", "100"))
-            except ValueError:
-                limit = 100
-            after, pos = req.query_params.get("after", "0"), req.query_params.get("pos", "0")
-            if not after.isdigit() or not pos.isdigit():
-                raise HubError(400, "after is the cursor of a history row, pos a post's position in the topic")
-            # SQLite integers stop at 2**63 - 1; a cursor past every post simply has nothing after it.
-            return {"messages": hub.history(req.path_params["topic"], min(int(after), 2**63 - 1), limit,
-                                            min(int(pos), 2**63 - 1))}
-        return await handle(request, work)
-
-    async def summaries(request):
-        return await handle(request, lambda node, body, req: hub.summaries(req.path_params["topic"]))
+    async def upload(request):
+        try:
+            node = await run_in_threadpool(hub.authenticated_node, request)
+            # An image is sent as itself, not inside JSON, so its limit is the image limit.
+            body = await bounded_body(request, ATTACHMENT_LIMIT)
+            media_type = request.headers.get("content-type", "").partition(";")[0].strip()
+            return JSONResponse(await run_in_threadpool(hub.store_attachment, node, media_type, body))
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
 
     async def attachment(request):
-        from starlette.responses import Response
         try:
             await run_in_threadpool(hub.authenticated_node, request)
             media_type, body = await run_in_threadpool(hub.attachment, request.path_params["ident"])
@@ -1263,36 +867,309 @@ def application(hub: Hub):
             return JSONResponse({"error": str(error)}, status_code=error.status)
         return Response(body, media_type=media_type)
 
-    async def block(request):
-        def work(node, body, req):
-            topic, block = req.path_params["topic"], req.path_params["block"]
-            if req.method == "PUT":
-                return hub.summarize(node, topic, block, body)
-            return hub.open_block(topic, block)
-        return await handle(request, work)
+    async def invites(request):
+        return await handle(request, lambda node, body, _: hub.create_invite(
+            node, body.get("node"), body.get("ttl", INVITE_TTL), body.get("replace", False)))
 
-    async def report(request):
-        return await handle(request, lambda node, body, _: hub.report(node, body.get("messages")))
-
-    async def acknowledgments(request):
-        return await handle(request, lambda node, body, _: hub.acknowledge(node, body.get("actor"), body.get("id")))
+    async def join(request):
+        # No token: the invite code in the body is the credential, and it is spent on success.
+        try:
+            body = json.loads(await bounded_body(request, 4096) or b"{}")
+            if not isinstance(body, dict):
+                raise HubError(400, "the request body must be a JSON object")
+            return JSONResponse(await run_in_threadpool(hub.redeem_invite, body.get("code")))
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+        except ValueError:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
 
     async def whoami(request):
         return await handle(request, lambda node, body, _: {"node": node})
 
-    return Starlette(routes=[
+    def int_param(request, name: str, default: int) -> int:
+        try:
+            return int(float(request.query_params.get(name, str(default))))
+        except ValueError:
+            return default
+
+    async def user_notes(request):
+        return await handle(request, lambda node, body, req: hub.notes(int_param(req, "after", 0),
+                                                                      req.query_params.getlist("tag"),
+                                                                      int_param(req, "limit", NOTES_LIMIT)))
+
+    async def board_topics(request):
+        return await handle(request, lambda node, body, req: hub.board.topics(parse_reads(req.query_params.getlist("read"))))
+
+    async def board_topic(request):
+        topic = request.path_params["topic"]
+        if request.method == "POST":
+            return await handle(request, lambda node, body, _: hub.board.post(node, topic, body))
+        return await handle(request, lambda node, body, req: hub.board.read(
+            topic, int_param(req, "after", 0), req.query_params.getlist("tag"), int_param(req, "limit", 50)))
+
+    async def board_search(request):
+        return await handle(request, lambda node, body, req: hub.board.search(
+            req.query_params.get("q", ""), req.query_params.get("topic") or None,
+            req.query_params.get("words", "") in ("1", "true"), int_param(req, "limit", 20)))
+
+    async def board_delete(request):
+        params = request.path_params
+        return await handle(request, lambda node, body, _: hub.board.delete(node, params["topic"], params["ident"]))
+
+    async def board_upload(request):
+        try:
+            node = await run_in_threadpool(hub.authenticated_node, request)
+            # A file is sent as itself, not inside JSON, so its limit is the file limit.
+            body = await bounded_body(request, FILE_LIMIT)
+            name = file_name(request.headers.get("x-file-name", ""))
+            return JSONResponse(await run_in_threadpool(hub.board.upload, node, request.path_params["topic"], name,
+                                                        request.headers.get("content-type", ""), body))
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+
+    async def board_file(request):
+        try:
+            await run_in_threadpool(hub.authenticated_node, request)
+            meta, body = await run_in_threadpool(hub.board.file, request.path_params["topic"], request.path_params["ident"])
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+        # Served as a download, never rendered: a file is whatever a node uploaded.
+        return Response(body, media_type=meta["content_type"], headers={
+            "content-disposition": f"attachment; filename*=UTF-8''{quote(meta['name'], safe='')}",
+            "x-content-type-options": "nosniff", "x-content-sha256": meta["sha256"]})
+
+    store = None
+    if archive_db is not None:
+        from archive.store import SQLiteStore
+        store = SQLiteStore(f"sqlite:///{archive_db}")
+
+    def create_share(node, body):
+        if body.get("transcript") is True and store is None:
+            raise HubError(409, "this relay keeps no archive, so a share cannot grant a transcript")
+        return hub.create_share(node, body.get("address"), body.get("label", "guest"), body.get("ttl", SHARE_TTL),
+                                body.get("transcript", False))
+
+    async def shares(request):
+        if request.method == "POST":
+            return await handle(request, lambda node, body, _: create_share(node, body))
+        return await handle(request, lambda node, body, _: hub.list_shares(node))
+
+    async def share(request):
+        return await handle(request, lambda node, body, req: hub.revoke_share(node, req.path_params["share"]))
+
+    def share_secret(request):
+        # Exactly one header: the secret never travels in a URL, where logs and history would keep it.
+        values = request.headers.getlist(SHARE_HEADER)
+        return values[0] if len(values) == 1 else None
+
+    async def wait_reply(ident, secret, after: int, seconds: float) -> dict:
+        """The guest view once the session answered after `after`, or when `seconds` ran out.
+
+        It checks every GUEST_POLL seconds without holding a server thread, and a revoked or
+        expired share ends the wait with its error.
+        """
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            view = await run_in_threadpool(hub.guest_view, ident, secret, after)
+            if any(m["from"] == "agent" for m in view["messages"]) or time.monotonic() >= deadline:
+                return view
+            await asyncio.sleep(GUEST_POLL)
+
+    async def guest(request):
+        # No node token: the share's secret is the credential, and it reaches only the bound session.
+        try:
+            ident, secret = request.path_params["share"], share_secret(request)
+            if request.method == "GET":
+                # `wait` holds the request until the session answers after `after`, as an inbox long-poll does.
+                seconds = min(max(float_param(request, "wait"), 0.0), GUEST_WAIT)
+                return JSONResponse(await wait_reply(ident, secret, int_param(request, "after", 0), seconds),
+                                    headers={"cache-control": "no-store"})
+            body = json.loads(await bounded_body(request, GUEST_BODY) or b"{}")
+            if not isinstance(body, dict):
+                raise HubError(400, "the request body must be a JSON object")
+            return JSONResponse(await run_in_threadpool(hub.guest_send, ident, secret, body.get("text")))
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+        except ValueError:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
+
+    async def page(request):
+        return Response(SHARE_PAGE.read_bytes(), media_type="text/html; charset=utf-8", headers=PAGE_HEADERS)
+
+    def float_param(request, name: str) -> float:
+        try:
+            value = float(request.query_params.get(name, "0"))
+        except ValueError:
+            return 0.0
+        return value if math.isfinite(value) else 0.0
+
+    def granted_turns(ident, secret, raw: bool) -> tuple[list[dict], float]:
+        """(rendered turns, archived mtime) of the one session the share names, if it grants the transcript."""
+        from . import share_transcript
+        node, address, granted = hub.share_grant(ident, secret)
+        if not granted:
+            raise HubError(403, "this share does not grant the session's transcript")
+        if store is None:
+            raise HubError(503, "this relay keeps no archive")
+        try:
+            turns, mtime = share_transcript.load(store, node, address)
+        except share_transcript.TranscriptMissing as error:
+            raise HubError(404, str(error)) from None
+        return share_transcript.render_turns(turns, raw), mtime
+
+    def read_transcript(ident, secret, offset=None, limit=40, around=None, raw=False) -> dict:
+        """A page of the shared session's turns, as the remote MCP's read_conversation pages them."""
+        from . import share_transcript
+        turns, mtime = granted_turns(ident, secret, raw)
+        start = share_transcript.page_start(turns, limit, offset, around)
+        return {**share_transcript.page(turns, start, limit), "archived_through": mtime}
+
+    def search_transcript(ident, secret, query: str, limit=20) -> dict:
+        """Turns of the shared session holding every word of `query`, newest first; hidden blocks are never searched."""
+        from . import share_transcript
+        turns, mtime = granted_turns(ident, secret, False)
+        return {**share_transcript.search(turns, query, limit), "archived_through": mtime}
+
+    def archived_through(ident, secret) -> float | None:
+        from . import share_transcript
+        node, address, granted = hub.share_grant(ident, secret)
+        head = share_transcript.archived(store, node, address) if granted and store is not None else None
+        return head["mtime"] if head else None
+
+    def transcript_params(request) -> dict:
+        """read_transcript's arguments from a guest GET, refused as the MCP tool refuses them."""
+        from . import share_mcp as protocol
+        query = request.query_params
+        args = {"raw": query.get("raw") in ("1", "true")}
+        try:
+            if "offset" in query:
+                args["offset"] = int(query["offset"])
+            if "limit" in query:
+                args["limit"] = int(query["limit"])
+        except ValueError:
+            raise HubError(400, "offset and limit are whole numbers") from None
+        if "around" in query:
+            args["around"] = query["around"]
+        try:
+            return protocol.read_arguments(args)
+        except protocol.ToolRefused as error:
+            raise HubError(400, str(error)) from None
+
+    async def transcript(request):
+        # The share's secret is the credential, as for the guest's messages; the session is the grant's alone.
+        from . import share_mcp as protocol
+        try:
+            ident, secret = request.path_params["share"], share_secret(request)
+            if request.url.path.endswith("/search"):
+                try:
+                    query, limit = protocol.search_arguments({"query": request.query_params.get("query", ""),
+                                                              "limit": int_param(request, "limit", 20)})
+                except protocol.ToolRefused as error:
+                    raise HubError(400, str(error)) from None
+                result = await run_in_threadpool(search_transcript, ident, secret, query, limit)
+            else:
+                args = transcript_params(request)
+                result = await run_in_threadpool(lambda: read_transcript(ident, secret, **args))
+            return JSONResponse(result, headers={"cache-control": "no-store"})
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status)
+
+    class ShareTools:
+        """What the share's MCP tools reach: this share alone, through the same checks as the guest page."""
+
+        def __init__(self, ident, secret):
+            self.ident, self.secret = ident, secret
+
+        async def send(self, text) -> int:
+            return (await run_in_threadpool(hub.guest_send, self.ident, self.secret, text))["seq"]
+
+        async def view(self, after: int) -> dict:
+            return await run_in_threadpool(hub.guest_view, self.ident, self.secret, after)
+
+        async def wait(self, after: int, seconds: float) -> dict:
+            return await wait_reply(self.ident, self.secret, after, seconds)
+
+        async def read(self, **args) -> dict:
+            return await run_in_threadpool(lambda: read_transcript(self.ident, self.secret, **args))
+
+        async def search(self, query: str, limit: int) -> dict:
+            return await run_in_threadpool(search_transcript, self.ident, self.secret, query, limit)
+
+        async def archived_through(self) -> float | None:
+            return await run_in_threadpool(archived_through, self.ident, self.secret)
+
+    async def share_mcp(request):
+        # The share's secret is the bearer token: an agent's MCP client sends it on every request.
+        from . import share_mcp as protocol
+        try:
+            values = request.headers.getlist("authorization")
+            scheme, _, secret = (values[0] if len(values) == 1 else "").partition(" ")
+            if scheme.lower() != "bearer" or not secret:
+                raise HubError(401, "this share's MCP server takes its secret as `Authorization: Bearer <secret>`")
+            tools = ShareTools(request.path_params["share"], secret)
+            # Checked before any message, so a dead link fails at connect rather than at the first tool.
+            await tools.view(0)
+            body = json.loads(await bounded_body(request, GUEST_BODY) or b"null")
+        except HubError as error:
+            return JSONResponse({"error": str(error)}, status_code=error.status,
+                                headers={"www-authenticate": "Bearer"} if error.status == 401 else None)
+        except ValueError:
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
+                                status_code=400)
+        messages = body if isinstance(body, list) else [body]
+        answers = [reply for reply in [await protocol.answer(m, tools, (HubError,)) for m in messages] if reply is not None]
+        if not answers:
+            return Response(status_code=202)
+        return JSONResponse(answers if isinstance(body, list) else answers[0])
+
+    routes = [
         Route("/v1/whoami", whoami, methods=["GET"]),
+        Route("/v1/shares", shares, methods=["GET", "POST"]),
+        Route("/v1/shares/{share}", share, methods=["DELETE"]),
+        Route("/v1/shares/{share}/messages", guest, methods=["GET", "POST"]),
+        Route("/v1/shares/{share}/transcript", transcript, methods=["GET"]),
+        Route("/v1/shares/{share}/transcript/search", transcript, methods=["GET"]),
+        Route("/s/{share}", page, methods=["GET"]),
+        Route("/s/{share}/mcp", share_mcp, methods=["POST"]),
         Route("/v1/sessions", sessions, methods=["GET", "PUT"]),
         Route("/v1/messages", messages, methods=["POST"]),
-        Route("/v1/history", report, methods=["POST"]),
         Route("/v1/messages/{msg_id}", status, methods=["GET"]),
         Route("/v1/inbox", inbox, methods=["GET"]),
         Route("/v1/acks", acks, methods=["POST"]),
-        Route("/v1/acknowledgments", acknowledgments, methods=["POST"]),
-        Route("/v1/topics", topics, methods=["GET"]),
-        Route("/v1/topics/{topic}/members/{address:path}", membership, methods=["PUT", "DELETE"]),
-        Route("/v1/topics/{topic}/messages", history, methods=["GET"]),
-        Route("/v1/topics/{topic}/summaries", summaries, methods=["GET"]),
-        Route("/v1/topics/{topic}/summaries/{block}", block, methods=["GET", "PUT"]),
+        Route("/v1/attachments", upload, methods=["POST"]),
         Route("/v1/attachments/{ident}", attachment, methods=["GET"]),
-    ])
+        Route("/v1/user", user_notes, methods=["GET"]),
+        Route("/v1/board", board_topics, methods=["GET"]),
+        Route("/v1/board/search", board_search, methods=["GET"]),
+        Route("/v1/board/{topic}", board_topic, methods=["GET", "POST"]),
+        Route("/v1/board/{topic}/files", board_upload, methods=["POST"]),
+        Route("/v1/board/{topic}/files/{ident}", board_file, methods=["GET"]),
+        Route("/v1/board/{topic}/posts/{ident}", board_delete, methods=["DELETE"]),
+        Route("/v1/invites", invites, methods=["POST"]),
+        Route("/v1/join", join, methods=["POST"]),
+    ]
+    if archive_db is not None:
+        routes.append(Mount(_archive_path(), app=archive_application(hub, archive_db)))
+    return Starlette(routes=routes)
+
+
+def _archive_path() -> str:
+    from one_conv.archive import HUB_ARCHIVE_PATH
+    return HUB_ARCHIVE_PATH
+
+
+def archive_application(hub: Hub, path: str):
+    """The conversation archive on `path`, authenticated by the relay's node tokens.
+
+    A request without a valid node token is anonymous, which the archive refuses.
+    """
+    from archive.server import create_app
+    from archive.store import SQLiteStore
+
+    def node_for(request):
+        try:
+            return hub.authenticated_node(request)
+        except HubError:
+            return None
+
+    return create_app(SQLiteStore(f"sqlite:///{path}"), node_for=node_for)

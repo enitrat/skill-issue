@@ -13,7 +13,7 @@
 # [tool.uv]
 # exclude-newer = "2026-10-27T00:00:00Z"
 # ///
-"""Read your own local Claude Code / Codex CLI / Cursor / Oh My Pi conversation history.
+"""Read your own local Claude Code / Codex CLI / Cursor / Oh My Pi / Antigravity CLI conversation history.
 
 Claude Code writes every session to `~/.claude/projects/<cwd-encoded>/<uuid>.jsonl`
 — one JSON-lines file per session, in (roughly) the Anthropic Messages API shape:
@@ -41,7 +41,11 @@ across all four sources at once:
   order) and `bubbleId:<composerId>:<bubbleId>` (each bubble's text). Oh My Pi
   writes `~/.omp/agent/sessions/<cwd-encoded>/<timestamp>_<uuid>.jsonl`
   (override with `$OMP_HOME`); cwd/id/title live on the `session` event, so
-  this CLI groups by that recorded cwd the way Codex does. Every backend
+  this CLI groups by that recorded cwd the way Codex does. The Antigravity
+  CLI (agy) writes `~/.gemini/antigravity-cli/brain/<id>/.system_generated/
+  logs/transcript_full.jsonl`, one step per line, and keeps each
+  conversation's title and workspace in its `conversation_summaries.db`
+  index (override with `$ONE_CONV_AGY_HOME`). Every backend
   normalizes into the same `Turn(ts, role, blocks)` shape, so
   rendering/cleaning/search all work identically regardless of source.
 * **The directory name is not the source of truth for the project path**
@@ -60,7 +64,7 @@ across all four sources at once:
   mirrors Slack's `thread <channel> <ts>`: reads exactly one thread in full
   (defaults to the most recent; `--nth`/`--session` to pick another). `search`
   full-text-searches across everything; `find` locates a thread by its
-  derived title (name) across every project. `--source claude|codex|cursor|omp`
+  derived title (name) across every project. `--source claude|codex|cursor|omp|agy`
   scopes any of these to one backend. `fork`/`send` hand off to a real
   `claude --resume [--fork-session]` process to continue a past Claude Code
   thread live or headlessly — Claude-only for now (Codex has an analogous
@@ -93,14 +97,13 @@ import os
 import re
 import shlex
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
 import time
 import tempfile
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -119,7 +122,7 @@ logging.basicConfig(
 log = logging.getLogger("one-conv")
 
 CLOUD_SOURCES = ("claude-chat", "codex-cloud", "cowork-cloud")
-SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "chatgpt", "corpus", *CLOUD_SOURCES)
+SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "agy", "chatgpt", "corpus", *CLOUD_SOURCES)
 
 # Resolve the checkout behind the launcher symlink for the shared provider package.
 _PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -146,8 +149,21 @@ CURSOR_WORKSPACE_STORAGE = CURSOR_USER_DIR / "workspaceStorage"
 # Code owns that directory and this CLI never writes into it. Claude Code and
 # Codex have no concept of read/unread; Cursor does (its own composerHeaders
 # flag, read directly — never written to by this tool). This file tracks
-# Claude Code, Codex, and Oh My Pi threads.
-STATE_DIR = Path(os.environ.get("ONE_CONV_STATE_DIR", os.environ.get("AGENT_CONV_STATE_DIR", str(Path.home() / ".config" / ("agent-conv-cli" if (Path.home() / ".config/agent-conv-cli").exists() else "one-conv-cli")))))
+# Claude Code, Codex, Oh My Pi and agy threads.
+def _default_state_dir() -> Path:
+    override = os.environ.get("ONE_CONV_STATE_DIR") or os.environ.get("AGENT_CONV_STATE_DIR")
+    if override:
+        return Path(override)
+    legacy = Path.home() / ".config" / "agent-conv-cli"
+    try:
+        if legacy.exists():
+            return legacy
+    except OSError:
+        pass
+    return Path.home() / ".config" / "one-conv-cli"
+
+
+STATE_DIR = _default_state_dir()
 READ_STATE_FILE = STATE_DIR / "read-state.json"
 
 _SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
@@ -297,9 +313,10 @@ def _session_cwd(path: Path) -> str | None:
 
 def _encode_path(cwd: str) -> str:
     """Reproduce Claude Code's lossy directory-name encoding for a cwd (every
-    `/` and `.` becomes `-`), so a candidate cwd can be checked against a real
-    project-directory name on disk."""
-    return re.sub(r"[/.]", "-", cwd)
+    character other than an ASCII letter or digit becomes `-`, so `/`, `.`,
+    `@`, spaces and `_` alike), so a candidate cwd can be checked against a
+    real project-directory name on disk."""
+    return re.sub(r"[^a-zA-Z0-9]", "-", cwd)
 
 
 def _project_cwd(project_dir: Path) -> str:
@@ -1254,6 +1271,165 @@ def _omp_session_tokens(path: Path) -> int | None:
     return total if found else None
 
 
+# ---------------------------------------------------------------------------
+# Antigravity CLI (agy) backend
+#
+# ~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/logs/
+# transcript_full.jsonl — one JSON-lines file per conversation, one line per
+# step (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC` tool output, `SYSTEM_MESSAGE`,
+# `ERROR_MESSAGE`). `transcript.jsonl` beside it truncates long fields. The
+# title and workspace live in agy's own `conversation_summaries.db` index.
+# Override the home with $ONE_CONV_AGY_HOME.
+# ---------------------------------------------------------------------------
+
+AGY_HOME = Path(os.environ.get("ONE_CONV_AGY_HOME", str(Path.home() / ".gemini" / "antigravity-cli")))
+AGY_BRAIN_DIR = AGY_HOME / "brain"
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
+# agy opens every tool output with its start and end times, often twice.
+_AGY_TIMING_RE = re.compile(r"\A(?:(?:Created|Completed) At: [^\n]*\n)+")
+# The block's own tag opens a line; agy's preamble names the tag mid-sentence.
+_AGY_SYSTEM_MESSAGE_RE = re.compile(r"(?:^|\n)<SYSTEM_MESSAGE>\n?(.*?)\n?</SYSTEM_MESSAGE>", re.DOTALL)
+
+_agy_project_cache: dict[str, list[tuple[Path, dict]]] | None = None
+
+
+def _agy_transcript(folder: Path) -> Path | None:
+    logs = folder / ".system_generated" / "logs"
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        if (logs / name).is_file():
+            return logs / name
+    return None
+
+
+def _agy_index() -> dict[str, dict]:
+    """conversation id -> {cwd, title} from agy's summaries index; empty when it is missing."""
+    database = AGY_HOME / "conversation_summaries.db"
+    if not database.is_file():
+        return {}
+    try:
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2) as conn:
+            rows = conn.execute("SELECT conversation_id, title, preview, workspace_uris FROM conversation_summaries").fetchall()
+    except sqlite3.Error as error:
+        log.warning("agy conversation index unreadable: %s", error)
+        return {}
+    index = {}
+    for conversation_id, title, preview, workspaces in rows:
+        try:
+            uris = json.loads(workspaces or "[]")
+        except ValueError:
+            uris = []
+        cwd = next((uri.removeprefix("file://") for uri in uris if isinstance(uri, str) and uri.startswith("file://")), None)
+        index[conversation_id] = {"cwd": cwd, "title": (title or "").strip() or (preview or "").strip()}
+    return index
+
+
+def _agy_history_cwds() -> dict[str, str]:
+    """conversation id -> workspace from agy's prompt history, for conversations the index lacks."""
+    cwds: dict[str, str] = {}
+    try:
+        lines = (AGY_HOME / "history.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return cwds
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("conversationId") and row.get("workspace"):
+            cwds.setdefault(row["conversationId"], row["workspace"])
+    return cwds
+
+
+def _agy_projects_map() -> dict[str, list[tuple[Path, dict]]]:
+    global _agy_project_cache
+    if _agy_project_cache is None:
+        by_cwd: dict[str, list[tuple[Path, dict]]] = {}
+        if AGY_BRAIN_DIR.is_dir():
+            index, history = _agy_index(), None
+            for folder in AGY_BRAIN_DIR.iterdir():
+                path = _agy_transcript(folder) if folder.is_dir() else None
+                if path is None:
+                    continue
+                meta = index.get(folder.name) or {}
+                cwd = meta.get("cwd")
+                if not cwd:
+                    history = _agy_history_cwds() if history is None else history
+                    cwd = history.get(folder.name, "(unknown workspace)")
+                by_cwd.setdefault(cwd, []).append((path, {"session_id": folder.name, "title": meta.get("title") or ""}))
+        _agy_project_cache = by_cwd
+    return _agy_project_cache
+
+
+def _agy_iter_projects():
+    for cwd in _agy_projects_map():
+        yield ProjectHandle(source="agy", cwd=cwd, key=cwd)
+
+
+def _agy_project_sessions(project: ProjectHandle) -> list[SessionHandle]:
+    return sorted((SessionHandle(source="agy", uuid=meta["session_id"], project_cwd=project.cwd, path=path,
+                                 mtime=path.stat().st_mtime, title_hint=meta.get("title") or None)
+                   for path, meta in _agy_projects_map().get(project.cwd, [])),
+                  key=lambda handle: handle.mtime, reverse=True)
+
+
+def _agy_iter_turns(path: Path):
+    """Normalize agy steps into Turn/blocks.
+
+    A prompt's `<USER_REQUEST>` is its text; the metadata agy appends is dropped. Tool output
+    (`GENERIC`) and system notices become tool_result blocks, so compact rendering drops them
+    and `--raw` keeps them, except a relayed one-conv message, which reads as a user turn.
+    Errors agy retries (capacity, transport) are not conversation.
+    """
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                step = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(step, dict):
+                continue
+            kind, ts, content = step.get("type"), step.get("created_at", ""), step.get("content") or ""
+            if kind == "USER_INPUT":
+                match = _AGY_USER_REQUEST_RE.search(content)
+                text = (match.group(1) if match else content).strip()
+                if text:
+                    yield Turn(ts=ts, role="user", blocks=[{"type": "text", "text": text}])
+            elif kind == "PLANNER_RESPONSE":
+                blocks: list[dict] = []
+                if step.get("thinking"):
+                    blocks.append({"type": "thinking", "thinking": step["thinking"]})
+                if content.strip():
+                    blocks.append({"type": "text", "text": content})
+                for call in step.get("tool_calls") or []:
+                    if isinstance(call, dict):
+                        blocks.append({"type": "tool_use", "name": call.get("name", "?"), "input": call.get("args") or {}})
+                if blocks:
+                    yield Turn(ts=ts, role="assistant", blocks=blocks)
+            elif kind == "SYSTEM_MESSAGE" and "<one-conv-message" in content:
+                match = _AGY_SYSTEM_MESSAGE_RE.search(content)
+                yield Turn(ts=ts, role="user", blocks=[{"type": "text", "text": (match.group(1) if match else content).strip()}])
+            elif kind in ("GENERIC", "SYSTEM_MESSAGE") and content.strip():
+                body = _AGY_TIMING_RE.sub("", content)
+                yield Turn(ts=ts, role="user", blocks=[{"type": "tool_result", "content": body or content}])
+
+
+def _agy_session_tokens(path: Path) -> int | None:
+    """Input + output only — cache reads excluded, same as Claude."""
+    total = 0
+    found = False
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                step = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(step, dict) or step.get("type") != "PLANNER_RESPONSE":
+                continue
+            if "input_tokens" in step or "output_tokens" in step:
+                found = True
+                total += int(step.get("input_tokens") or 0) + int(step.get("output_tokens") or 0)
+    return total if found else None
+
 
 # ---------------------------------------------------------------------------
 # Unified dispatch — every command operates on ProjectHandle/SessionHandle,
@@ -1271,9 +1447,20 @@ def _omp_session_tokens(path: Path) -> int | None:
 # `chatgpt sync` pulls conversations over the web API into CHATGPT_CACHE, and
 # every read command works off that cache — so `chats`/`read`/`search` stay
 # offline and fast, exactly like the file-backed sources.
-CHATGPT_CACHE = Path(
-    os.environ.get("ONE_CONV_CHATGPT_CACHE", os.environ.get("AGENT_CONV_CHATGPT_CACHE", str(Path.home() / ".cache" / ("agent-conv-cli" if (Path.home() / ".cache/agent-conv-cli").exists() else "one-conv-cli") / "chatgpt")))
-)
+def _default_chatgpt_cache() -> Path:
+    override = os.environ.get("ONE_CONV_CHATGPT_CACHE") or os.environ.get("AGENT_CONV_CHATGPT_CACHE")
+    if override:
+        return Path(override)
+    legacy = Path.home() / ".cache" / "agent-conv-cli"
+    try:
+        if legacy.exists():
+            return legacy / "chatgpt"
+    except OSError:
+        pass
+    return Path.home() / ".cache" / "one-conv-cli" / "chatgpt"
+
+
+CHATGPT_CACHE = _default_chatgpt_cache()
 CHATGPT_HOST = "https://chatgpt.com"
 CHATGPT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -1987,9 +2174,6 @@ def _chatgpt_epoch(value) -> float:
         return 0.0
 
 
-_THIS_MACHINE = socket.gethostname().split(".")[0]
-
-
 def _native_projects(sources: tuple[str, ...]):
     # A machine reading only archived Claude history has no projects directory; that is not an error then.
     from one_conv.archive import configured_url
@@ -2003,6 +2187,8 @@ def _native_projects(sources: tuple[str, ...]):
         yield from _cursor_cli_iter_projects()
     if "omp" in sources:
         yield from _omp_iter_projects()
+    if "agy" in sources:
+        yield from _agy_iter_projects()
     if "chatgpt" in sources:
         yield from _chatgpt_iter_projects()
     yield from _cloud_projects(sources)
@@ -2216,6 +2402,8 @@ def _native_project_sessions(project: ProjectHandle) -> list[SessionHandle]:
         return _cursor_cli_project_sessions(project)
     if project.source == "omp":
         return _omp_project_sessions(project)
+    if project.source == "agy":
+        return _agy_project_sessions(project)
     if project.source == "chatgpt":
         return _chatgpt_project_sessions(project)
     return []
@@ -2245,9 +2433,10 @@ def _archive_handle(row: dict) -> SessionHandle:
 
 
 # Live sessions are addressed NODE/harness:id across machines; a bare harness:id is this machine's.
-LIVE_ADDRESS = re.compile(r"(?:(?P<node>[a-z0-9][a-z0-9-]{0,31})/)?(?P<harness>claude|codex|omp|cursor):"
+LIVE_ADDRESS = re.compile(r"(?:(?P<node>[a-z0-9][a-z0-9-]{0,31})/)?(?P<harness>claude|codex|omp|cursor|agy):"
                           r"(?P<session>[A-Za-z0-9][A-Za-z0-9._-]{0,127})")
-HARNESS_SOURCES = {"claude": ("claude",), "codex": ("codex",), "omp": ("omp",), "cursor": ("cursor", "cursor-cli")}
+HARNESS_SOURCES = {"claude": ("claude",), "codex": ("codex",), "omp": ("omp",), "cursor": ("cursor", "cursor-cli"),
+                   "agy": ("agy",)}
 SOURCE_HARNESS = {source: harness for harness, sources in HARNESS_SOURCES.items() for source in sources}
 
 
@@ -2304,8 +2493,11 @@ def _address_handle(address: str) -> SessionHandle:
                 newest[_record_identity(handle)] = handle
     if not newest:
         where = "this machine" if node is None or node == here else f"the archive for node {node}"
-        hint = "" if archive else " (no archive is configured: run `one-conv live serve` against the controller)"
+        hint = "" if archive else " (no archive is configured: run `one-conv live serve` against a relay)"
         raise click.ClickException(f"No conversation {address} on {where}{hint}.")
+    # A full id names one conversation even when longer ids (e.g. `<id>.orphaned-...` copies) share it as a prefix.
+    exact = {key: handle for key, handle in newest.items() if handle.uuid == session}
+    newest = exact or newest
     if len({handle.uuid for handle in newest.values()}) > 1:
         choices = ", ".join(sorted({handle.uuid for handle in newest.values()})[:10])
         raise click.ClickException(f"Several conversations match {address}; use the full id: {choices}")
@@ -2367,6 +2559,8 @@ def _handle_iter_turns(handle: SessionHandle, include_subagents: bool) -> list[T
         return _cursor_cli_iter_turns(handle.path)
     if handle.source == "omp":
         return list(_omp_iter_turns(handle.path))
+    if handle.source == "agy":
+        return list(_agy_iter_turns(handle.path))
     if handle.source == "chatgpt":
         return _chatgpt_iter_turns(handle.path)
     return []
@@ -2383,6 +2577,8 @@ def _handle_token_total(handle: SessionHandle) -> int | None:
         return _cursor_session_tokens(handle.composer_id)
     if handle.source == "omp":
         return _omp_session_tokens(handle.path)
+    if handle.source == "agy":
+        return _agy_session_tokens(handle.path)
     return None
 
 
@@ -2704,22 +2900,35 @@ def _print_handle_list(cwd_label: str, handles: list[SessionHandle], as_json: bo
 
 
 from one_conv.namespaces import NamespaceRoot, SourceChoice, install as install_namespaces, selected_sources
+from one_conv.cloud_send import register_accounts as _register_cloud_accounts
+from one_conv import handoff, update_check
 
 
 @click.group(cls=NamespaceRoot, context_settings={"help_option_names": ["-h", "--help"]},
              epilog="\b\nExamples:\n  one-conv cloud --help\n  one-conv local --help\n\nLegacy top-level commands remain available as compatibility aliases.")
 def cli() -> None:
     """Read conversation history from cloud products or local agent tools."""
-    # Local accounting must not trigger unrelated history exports.
-    if click.get_current_context().invoked_subcommand != "hr":
-        _archive_sync_in_background()
+    _archive_sync_in_background()
+    _show_update_notice()
+
+
+# Hooks and daemons have no reader for stderr; the MCP server puts the notice in its instructions.
+_NO_UPDATE_NOTICE = {"mcp", "update", "cursor-hook", "agy-hook", "serve", "bridge"}
+
+
+def _show_update_notice() -> None:
+    if _NO_UPDATE_NOTICE & set(sys.argv[1:]):
+        return
+    text = update_check.cli_notice(STATE_DIR)
+    if text:
+        click.echo(text, err=True)
 
 
 _SOURCE_OPTION = click.option(
     "--source",
     "source_filter",
     type=SourceChoice(SOURCES),
-    help="Restrict to one source (default: claude + codex + cursor + cursor-cli + omp + chatgpt, all at once).",
+    help="Restrict to one source (default: claude + codex + cursor + cursor-cli + omp + agy + chatgpt, all at once).",
 )
 
 
@@ -2884,7 +3093,7 @@ def thread(
     read (see `unread`) unless --no-mark-read is passed.
 
     QUERY may instead be a live address, NODE/harness:id (harness claude,
-    codex, omp or cursor), as `one-conv live ls` and message envelopes show
+    codex, omp, cursor or agy), as `one-conv live ls` and message envelopes show
     it: read from this machine's history when NODE is this machine, and from
     the live hub's archive otherwise. `--around` narrows the output to the
     turns around a time or a message.
@@ -2946,82 +3155,6 @@ def thread(
         click.echo(f"{marker}{_local_ts(m['ts'])}  {m['role']}: {m['text']}\n")
 
 
-# --- export: text-only session snapshots for `tune` ----------------------------
-#
-# Every session, every source, as one small JSON file of user/assistant text:
-# what was said and answered, never tool output.
-
-# Token-shaped strings that tool output leaks into transcripts. Each pattern is
-# replaced by a marker so a transcript can never re-leak a credential.
-_SECRET_PATTERNS = [
-    ("slack", re.compile(r"xox[abcpes]-[A-Za-z0-9-]{20,}")),
-    ("github", re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}")),
-    ("1password", re.compile(r"ops_[A-Za-z0-9_-]{40,}")),
-    ("google", re.compile(r"ya29\.[A-Za-z0-9_-]{30,}")),
-    ("aws", re.compile(r"AKIA[0-9A-Z]{16}")),
-    ("bearer", re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{30,}")),
-    ("privkey", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
-]
-
-
-def _scrub_secrets(text: str) -> str:
-    for kind, pattern in _SECRET_PATTERNS:
-        text = pattern.sub(f"[REDACTED:{kind}]", text)
-    return text
-
-
-def _session_author(cwd: str, first_text: str) -> str:
-    """Who typed the user turns: a person, or a launcher/worker prompting headlessly."""
-    if "/heartbeats/" in cwd or first_text.startswith(("Lis et applique", "Read and follow the instructions")):
-        return "system"
-    return "human"
-
-
-def _export_session(handle: SessionHandle, machine: str, out_root: Path) -> Path | None:
-    """Write one session file; return its path, or None when the stored copy is already current."""
-    target = out_root / machine / handle.source / _encode_path(handle.project_cwd) / f"{handle.uuid}.json"
-    if target.exists():
-        try:
-            if json.loads(target.read_text()).get("mtime", 0) >= handle.mtime:
-                return None
-        except (OSError, ValueError):
-            pass
-    turns = _handle_rendered_turns(handle, raw=False, include_subagents=False, limit=0)
-    if not turns:
-        return None
-    first_user = next((t["text"] for t in turns if t["role"] == "user"), "")
-    doc = {
-        "source": handle.source,
-        "session": handle.uuid,
-        "machine": machine,
-        "cwd": handle.project_cwd,
-        "title": _scrub_secrets(_handle_title(handle)),
-        "author": _session_author(handle.project_cwd, first_user),
-        "mtime": handle.mtime,
-        "started": turns[0]["ts"],
-        "last": turns[-1]["ts"],
-        "turns": [{"ts": t["ts"], "role": t["role"], "text": _scrub_secrets(t["text"])} for t in turns],
-    }
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n")
-    return target
-
-
-def _export_all(out_root: Path, machine: str, sources: tuple[str, ...], cutoff: float = 0.0) -> tuple[list[str], int]:
-    """Export every session in scope; return written relative paths and the already-current count."""
-    written, skipped = [], 0
-    for project in _iter_all_projects(sources):
-        for handle in _project_sessions(project):
-            if handle.mtime < cutoff:
-                continue
-            path = _export_session(handle, machine, out_root)
-            if path is None:
-                skipped += 1
-            else:
-                written.append(str(path.relative_to(out_root)))
-    return written, skipped
-
-
 def _sessions_for_scope(project_query: str | None, sources: tuple[str, ...]) -> list[SessionHandle]:
     """Every session across the matching projects (or every project in scope,
     if no query) — recency-sorted, merged across sources. Shared by
@@ -3071,7 +3204,7 @@ def _exact_search(needle, sessions, sources, candidates, limit):
         cursor_ids = _cursor_composer_ids_matching(needle)
     results = []
     for h in sessions:
-        if not h.archive and h.source in ("claude", "codex", "omp") and probe:
+        if not h.archive and h.source in ("claude", "codex", "omp", "agy") and probe:
             with h.path.open("rb") as f:
                 if probe not in f.read().lower():
                     continue
@@ -3140,16 +3273,19 @@ def _index_identity(handle):
     return f"{handle.source}:{handle.composer_id or handle.uuid}", repr(handle.mtime)
 
 
-def _ranked_search(needles, sessions, candidates, limit, complete_sources, semantic_query=None):
-    """Best `limit` turns holding every needle, from the persistent index refreshed for changed sessions.
+def _search_index():
+    from one_conv.ranking import SearchIndex
+    return SearchIndex(Path(os.environ.get("ONE_CONV_SEARCH_INDEX", str(STATE_DIR / SEARCH_INDEX))))
+
+
+def _indexed_scope(index, sessions, candidates, complete_sources, keep_indexed_archive):
+    """Sessions in scope keyed by index key, after re-indexing those that changed.
 
     Archived sessions are indexed only once the hub lists them as candidates, so a search never
-    downloads the whole archive. `complete_sources`, when `sessions` lists every session of those
-    sources, drops their indexed sessions that no longer exist. With `semantic_query`, turns rank by
-    meaning fused with BM25 over any needle, and already indexed archived sessions stay in scope.
+    downloads the whole archive; `keep_indexed_archive` also keeps archived sessions already indexed.
+    `complete_sources`, when `sessions` lists every session of those sources, drops their indexed
+    sessions that no longer exist.
     """
-    from one_conv.ranking import SearchIndex, snippet
-    index = SearchIndex(Path(os.environ.get("ONE_CONV_SEARCH_INDEX", str(STATE_DIR / SEARCH_INDEX))))
     stamps = index.stamps()
     scope, present = {}, set()
     for h in sessions:
@@ -3158,7 +3294,7 @@ def _ranked_search(needles, sessions, candidates, limit, complete_sources, seman
         except OSError:  # Deleted since it was listed.
             continue
         present.add(key)
-        if h.archive and h.archive["key"] not in candidates and not (semantic_query and stamps.get(key) == stamp):
+        if h.archive and h.archive["key"] not in candidates and not (keep_indexed_archive and stamps.get(key) == stamp):
             continue
         if stamps.get(key) != stamp:
             try:
@@ -3171,6 +3307,18 @@ def _ranked_search(needles, sessions, candidates, limit, complete_sources, seman
         scope[key] = h
     if complete_sources:
         index.forget(complete_sources, present)
+    return scope
+
+
+def _ranked_search(needles, sessions, candidates, limit, complete_sources, semantic_query=None):
+    """Best `limit` turns holding every needle, from the persistent index refreshed for changed sessions.
+
+    With `semantic_query`, turns rank by meaning fused with BM25 over any needle, and already
+    indexed archived sessions stay in scope.
+    """
+    from one_conv.ranking import snippet
+    index = _search_index()
+    scope = _indexed_scope(index, sessions, candidates, complete_sources, semantic_query is not None)
     if semantic_query is None:
         hits = index.top(needles, scope, limit)
     else:
@@ -3178,6 +3326,27 @@ def _ranked_search(needles, sessions, candidates, limit, complete_sources, seman
         _embed_pending(index, model, scope)
         hits = index.hybrid(needles, model.encode([semantic_query])[0], scope, limit)
     return [_search_row(scope[key], ts, role, snippet(text, needles)) for key, ts, role, text in hits]
+
+
+def _archive_candidates(needles, sessions, any_word):
+    """Keys of archived conversations holding every needle (any needle with `any_word`), from the hub."""
+    archive = _archive_state()
+    if not archive or not any(h.archive for h in sessions):
+        return set()
+    if archive["offline"]:
+        log.warning("Archived conversations were not searched.")
+        return set()
+    from one_conv.archive import ArchiveError
+    from concurrent.futures import ThreadPoolExecutor
+    try:  # Copies are merged on the full listing; only archived ones holding the needles are read.
+        # One hub round trip per needle; in parallel, a several-word query costs about one.
+        with ThreadPoolExecutor(len(needles)) as pool:
+            listings = list(pool.map(lambda needle: {row["key"] for row in archive["client"].list_conversations(query=needle)},
+                                     needles))
+    except ArchiveError as error:
+        log.warning("%s Archived conversations were not searched.", error)
+        return set()
+    return set.union(*listings) if any_word else set.intersection(*listings)
 
 
 @cli.command(epilog="\b\nExamples:\n  one-conv search 'rate limit' --json\n  one-conv search 'bridge reconnect' --ranked --limit 10\n"
@@ -3203,7 +3372,7 @@ def search(text: str, source_filter: str | None, project_query: str | None, limi
     any word of TEXT.
 
     A cheap pre-filter runs before any full parsing — a raw-bytes substring
-    check for claude/codex/omp's flat JSONL files, one batched SQL LIKE query
+    check for claude/codex/omp/agy's flat JSONL files, one batched SQL LIKE query
     for cursor's SQLite store (no single-file check is possible there) — so
     searching everywhere stays fast even with a lot of history.
 
@@ -3221,22 +3390,8 @@ def search(text: str, source_filter: str | None, project_query: str | None, limi
     if ranked and not needles:
         raise click.BadParameter("The query holds no word to rank.", param_hint="TEXT")
     sessions = _sessions_for_scope(project_query, sources)
-    archive = _archive_state()
-    candidates = set()
-    if archive and archive["offline"] and any(h.archive for h in sessions):
-        log.warning("Archived conversations were not searched.")
-    elif archive and any(h.archive for h in sessions):
-        from one_conv.archive import ArchiveError
-        from concurrent.futures import ThreadPoolExecutor
-        try:  # Copies are merged on the full listing; only archived ones holding every needle are read.
-            # One hub round trip per needle; in parallel, a several-word query costs about one.
-            with ThreadPoolExecutor(len(needles)) as pool:
-                listings = list(pool.map(lambda needle: {row["key"] for row in archive["client"].list_conversations(query=needle)},
-                                         needles))
-            # A semantic hit needs only one word in common with the query, or none.
-            candidates = set.union(*listings) if semantic else set.intersection(*listings)
-        except ArchiveError as error:
-            log.warning("%s Archived conversations were not searched.", error)
+    # A semantic hit needs only one word in common with the query, or none.
+    candidates = _archive_candidates(needles, sessions, any_word=semantic)
     if ranked:
         results = _ranked_search(needles, sessions, candidates, limit, () if project_query else sources,
                                  text if semantic else None)
@@ -3255,6 +3410,94 @@ def search(text: str, source_filter: str | None, project_query: str | None, limi
         click.echo(f"{_local_ts(r['ts'])}  [{r['source']}]  {r['cwd']}  [{r['session'][:8]}]  {r['role']}: {r['text']}")
 
 
+# Candidate turns ranked per evidence slot: enough to survive duplicates, caps and the budget.
+PACK_DEPTH_PER_EVIDENCE = 6
+
+
+@cli.command(hidden=True, epilog="\b\nExamples:\n  one-conv local pack 'why did the bridge drop messages'\n"
+                                  "  one-conv local pack 'how do we deploy the relay' --max-tokens 2000 --json")
+@click.argument("question")
+@_SOURCE_OPTION
+@click.option("--project", "project_query", help="Restrict to projects matching this query (default: all).")
+@click.option("--lexical", is_flag=True, help="Rank by the question's words only, without the embedding model.")
+@click.option("--max-tokens", default=4000, show_default=True, type=click.IntRange(min=200),
+              help="Token budget of the whole pack (characters / 4).")
+@click.option("--max-evidence", default=8, show_default=True, type=click.IntRange(min=1), help="Most excerpts kept.")
+@click.option("--max-sessions", default=5, show_default=True, type=click.IntRange(min=1),
+              help="Most distinct sessions the excerpts come from.")
+@click.option("--max-excerpt-chars", default=600, show_default=True, type=click.IntRange(min=80),
+              help="Longest excerpt of one turn.")
+@click.option("--fresh-days", default=30, show_default=True, type=click.IntRange(min=1),
+              help="Excerpts older than this many days are marked stale.")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+def pack(question: str, source_filter: str | None, project_query: str | None, lexical: bool, max_tokens: int,
+         max_evidence: int, max_sessions: int, max_excerpt_chars: int, fresh_days: int, as_json: bool) -> None:
+    """Build an answer pack: cited verbatim excerpts of past turns about QUESTION, within a token budget.
+
+    Hand a pack to another agent instead of making it search and read whole
+    conversations. Turns are ranked by closeness in meaning to QUESTION fused
+    with BM25 over its subject words, as in `search --semantic`; --lexical
+    ranks by the words alone, broadest coverage of them first. Without the
+    embedding model (offline first run) the pack falls back to words and warns
+    `semantic_unavailable`. Turns are then taken best first while they fit
+    --max-tokens, --max-evidence and --max-sessions; a turn repeating one
+    already taken is skipped. A matching
+    user turn brings the reply that followed it, so a question carries its
+    answer. Excerpts are quotes, never summaries: each cites its source,
+    project, session (and live address for agent sessions), time and the
+    SHA-256 of the whole turn. Secrets (API keys, tokens, private keys,
+    password assignments) and the home directory are redacted. Excerpts older
+    than --fresh-days are marked stale. Without --json the pack prints as
+    Markdown, ready to paste into a prompt.
+    """
+    from one_conv import pack as packing
+    from one_conv.ranking import words
+
+    needles = packing.topic_words(words(question))
+    if not needles:
+        raise click.BadParameter("The question holds no word to rank.", param_hint="QUESTION")
+    limits = packing.Limits(max_tokens, max_evidence, max_sessions, max_excerpt_chars, fresh_days)
+    sources = selected_sources(source_filter, SOURCES)
+    sessions = _sessions_for_scope(project_query, sources)
+    candidates = _archive_candidates(needles, sessions, any_word=True)
+    index = _search_index()
+    scope = _indexed_scope(index, sessions, candidates, () if project_query else sources, keep_indexed_archive=True)
+    vector, fallback = None, []
+    if not lexical:
+        try:
+            model = _semantic_model()
+        except (click.ClickException, OSError) as error:  # Words still answer; the pack says it lost meaning ranking.
+            log.warning("%s Ranking by words only.", getattr(error, "message", error))
+            fallback = ["semantic_unavailable"]
+        else:
+            _embed_pending(index, model, scope)
+            vector = model.encode([question])[0]
+    depth = max_evidence * PACK_DEPTH_PER_EVIDENCE
+
+    def offered(row, match):
+        turn_id, key, ts, role, text = row
+        citation = {name: value for name, value in _search_row(scope[key], ts, role, "").items()
+                    if name not in ("ts", "role", "text")}
+        return packing.Turn(turn_id, key, ts, role, text, citation, match)
+
+    rows = index.best(needles, vector, scope, depth)
+    if vector is None:  # A semantic hit may share no word with the question, so only word ranking is reordered.
+        rows = packing.by_coverage(rows, needles)
+    ranked = []
+    for row in rows:
+        ranked.append(offered(row, "query"))
+        # A matched question is worth little without its answer, which may share no word with it.
+        if row[3] == "user" and (reply := index.following(row[0])) and reply[3] == "assistant":
+            ranked.append(offered(reply, "answer"))
+    result = packing.build(question, needles, ranked, limits)
+    result["ranking"] = "lexical" if vector is None else "semantic"
+    result["warnings"] += fallback
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False))
+        return
+    click.echo(packing.render(result))
+
+
 @cli.command(epilog="\b\nExamples:\n  one-conv unread --json\n  one-conv unread --project PROJECT --limit 10")
 @_SOURCE_OPTION
 @click.option("--project", "project_query", help="Restrict to projects matching this query (default: all).")
@@ -3264,7 +3507,7 @@ def search(text: str, source_filter: str | None, project_query: str | None, limi
 def unread(source_filter: str | None, project_query: str | None, limit: int, mark_all_read: bool, as_json: bool) -> None:
     """List threads with activity you haven't seen yet, across every source.
 
-    Claude Code, Codex, Oh My Pi and the Cursor CLI have no concept of read/unread,
+    Claude Code, Codex, Oh My Pi, agy and the Cursor CLI have no concept of read/unread,
     so those are tracked via local bookkeeping (~/.config/one-conv-cli/read-state.json,
     override with $AGENT_CONV_STATE_DIR): a thread counts as unread until you
     view its full content via `thread` or `read --expand` (or catch up in
@@ -3312,7 +3555,7 @@ def find(text: str, source_filter: str | None, limit: int, as_json: bool) -> Non
     """Find a thread by name — i.e. by its derived title — across every
     project and source.
 
-    Cursor (IDE and CLI) and Oh My Pi store a real thread title; Claude Code/Codex don't,
+    Cursor (IDE and CLI), Oh My Pi and agy store a real thread title; Claude Code/Codex don't,
     so "name" there is the first substantive thing you said in it (same text
     `chats`/`read` derive titles from). Unlike `search`, which matches
     anywhere in a transcript and returns one row per matching turn, this
@@ -3572,32 +3815,64 @@ def send(
     click.echo(result.stdout if as_json else result.stdout.strip())
 
 
-def _port_seed_text(handle: SessionHandle, raw: bool, include_subagents: bool, limit: int) -> str:
-    turns = _handle_rendered_turns(handle, raw, include_subagents, limit)
+def _port_read_hint(handle: SessionHandle, turns: list[dict], low: int, high: int,
+                    raw: bool, include_subagents: bool) -> str:
+    """How to read turns LOW..HIGH (1-based) of the source thread: a `local thread` command and the MCP equivalent."""
+    address = _handle_address(handle)
+    target = [address] if address else [handle.project_cwd, "--source", handle.source, "--session", handle.uuid]
+    middle = (low + high) // 2
+    stamp = turns[middle - 1]["ts"]
+    reach = max(middle - low, high - middle)
+    window = ["--around", stamp, "--context", str(reach)] if stamp else []
+    flags = (["--raw"] if raw else []) + (["--include-subagents"] if include_subagents else [])
+    command = shlex.join(["one-conv", "local", "thread", *target, "--no-mark-read", *window, *flags])
+    tool = f'query "{address}"' if address else f'query "{handle.project_cwd}", source "{handle.source}", session "{handle.uuid}"'
+    if stamp:
+        # The MCP tool serves at most 100 turns on each side.
+        tool += f', around "{stamp}", context {min(reach, 100)}'
+    return f"`{command}` or the one-conv MCP read_conversation tool (namespace \"local\", {tool}{', raw true' if raw else ''})"
+
+
+def _port_seed_text(handle: SessionHandle, raw: bool, include_subagents: bool, limit: int,
+                    budget: int) -> tuple[str, str]:
+    """The opening prompt for the new agent, and the sentence naming what it leaves out ('' if nothing)."""
+    turns = _handle_rendered_turns(handle, raw, include_subagents, 0)
+    plan = handoff.select(turns, budget, limit)
+    note = handoff.describe(plan)
+    if plan.omitted:
+        hints = [(low, high, _port_read_hint(handle, turns, low, high, raw, include_subagents))
+                 for low, high in plan.omitted]
+        if len(hints) == 1:
+            note += f" Read them with {hints[0][2]}."
+        else:
+            note += " Read them with " + "; ".join(
+                f"turns {low}–{high}: {hint}" if low != high else f"turn {low}: {hint}" for low, high, hint in hints) + "."
     title = _handle_title(handle)
     lines = [
         f"Continuing a conversation ported from {handle.source} "
-        f"(project: {handle.project_cwd}, thread: {title}):",
-        "",
-        "---",
+        f"(project: {handle.project_cwd}, thread: {title}, session: {handle.uuid}).",
     ]
-    for t in turns:
-        lines.append(f"{t['role']}: {t['text']}")
+    if note:
+        lines.append(note)
+    lines += ["", "---"]
+    for index in plan.kept:
+        lines.append(handoff.render_turn(index, turns, plan))
         lines.append("")
-    lines.append("---")
-    lines.append("")
-    lines.append("Please pick up from here.")
-    return "\n".join(lines)
+    lines += ["---", "", "Please pick up from here."]
+    return "\n".join(lines), note
 
 
-@cli.command(epilog="\b\nExamples:\n  one-conv port PROJECT --into codex\n  one-conv port PROJECT --into claude --limit 20 --print --yes")
+@cli.command(epilog="\b\nExamples:\n  one-conv port PROJECT --into codex\n  one-conv port claude:SESSION --into codex --budget 32000\n  one-conv port PROJECT --into claude --limit 20 --print --yes")
 @click.argument("query")
 @click.option("--into", "target", type=click.Choice(("claude", "codex")), required=True, help="Which provider to start the new conversation in.")
 @_SOURCE_OPTION
 @click.option("--session", "session_uuid", help="Port exactly this thread (session UUID or prefix).")
 @click.option("--nth", default=1, help="Which thread to port, 1 = most recent (default).")
 @click.option("--match", default=0, help="Pick the Nth matching project (1-based).")
-@click.option("--limit", default=0, help="Only port the last N turns (0 = all).")
+@click.option("--limit", default=0, type=click.IntRange(min=0),
+              help="Only consider the last N turns besides the first request (0 = as many as --budget allows).")
+@click.option("--budget", default=handoff.DEFAULT_BUDGET, show_default=True, type=click.IntRange(min=0),
+              help="Characters of transcript in the seed (~4 per token); 0 = the whole thread.")
 @click.option("--raw", is_flag=True, help="Include thinking blocks and tool calls/results in the ported transcript.")
 @click.option("--include-subagents", is_flag=True, help="Include forked subagent turns (claude source only).")
 @click.option("--print", "headless", is_flag=True, help="Send headlessly and print the reply, instead of opening an interactive session.")
@@ -3613,6 +3888,7 @@ def port(
     nth: int,
     match: int,
     limit: int,
+    budget: int,
     raw: bool,
     include_subagents: bool,
     headless: bool,
@@ -3632,6 +3908,13 @@ def port(
     provider, started in the same directory, so the model has full context
     to pick up from a similar point without an exact state replay.
 
+    The seed fits --budget characters: a thread that fits transfers whole;
+    a longer one keeps its first user request and its most recent turns
+    whole, and names the omitted turns with the `local thread` command (and
+    MCP call) that reads them. Only a newest turn larger than the budget on
+    its own is cut, keeping its end. QUERY may also be a live address,
+    NODE/harness:id, as `local thread` accepts.
+
     Cursor can only ever be a source here, never a --into target: it has no
     CLI at all to start or seed a chat with a prompt (verified — `cursor
     --help` is purely an editor launcher: open files, diff, goto-line; no
@@ -3647,10 +3930,15 @@ def port(
     --no-mark-read is passed.
     """
     sources = selected_sources(source_filter, SOURCES)
-    projects = _resolve_projects(query, match, sources)
-    sessions = _all_sessions_for(projects)
-    handle = _pick_session_handle(sessions, session_uuid, nth)
-    seed = _port_seed_text(handle, raw, include_subagents, limit)
+    if LIVE_ADDRESS.fullmatch(query):
+        if session_uuid:
+            raise click.UsageError("A live address names one conversation; drop --session.")
+        handle = _address_handle(query)
+    else:
+        projects = _resolve_projects(query, match, sources)
+        sessions = _all_sessions_for(projects)
+        handle = _pick_session_handle(sessions, session_uuid, nth)
+    seed, note = _port_seed_text(handle, raw, include_subagents, limit, budget)
     cwd = handle.project_cwd
     title = _handle_title(handle)
 
@@ -3671,6 +3959,7 @@ def port(
         click.echo(f"  cwd:     {cwd}")
         first_line = seed.splitlines()[0] if seed else ""
         click.echo(f"  seed:    {len(seed)} chars, {len(seed.splitlines())} lines — {first_line}")
+        click.echo(f"  context: {note or 'whole thread, nothing omitted'}")
         cmd_display = cmd[:-1] + [f"<seed: {len(seed)} chars>"]
         click.echo(f"  command: {' '.join(shlex.quote(c) for c in cmd_display)}")
         return
@@ -3980,7 +4269,7 @@ def cloud_command(context):
                     obj={"browser_accounts": _chatgpt_accounts})
 
 
-_FEED_SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp")
+_FEED_SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "agy")
 
 
 def _feed_stamp(handle: SessionHandle) -> str:
@@ -4060,43 +4349,49 @@ def _feed_inbox_path(reader: str) -> Path | None:
         return None
 
 
+def _feed_board_lines(reader: str) -> list[str]:
+    from one_conv import board
+    return board.unread_lines(reader)
+
+
 from one_conv.feed import build_feed_command  # noqa: E402
 
 _feed_command = build_feed_command(_feed_find_threads, _feed_whoami, _feed_root, _feed_live_addresses,
-                                   _feed_inbox_path)
+                                   _feed_inbox_path, _feed_board_lines)
 _feed_command.hidden = True
 cli.add_command(_feed_command)
 
-from one_conv.live.prompts import build_prompts_command  # noqa: E402
-
-cli.add_command(build_prompts_command(_feed_find_threads, _feed_live_addresses))
-
 install_namespaces(cli, lambda: _chatgpt_accounts(), lambda: _claude_accounts(), LOGIN_PROFILES_DIR)
+# live send and the send_message tool reach claude-chat: addresses through these logins.
+_register_cloud_accounts(lambda: _claude_accounts())
 
-
-def _tune_snapshot(out_root: Path) -> tuple[int, int]:
-    # Corpus rows are archive copies of other sessions, so excluding them avoids training on duplicates.
-    sources = tuple(source for source in SOURCES if source != "corpus")
-    written, skipped = _export_all(out_root, _THIS_MACHINE, sources)
-    return len(written), skipped
-
-
-from one_conv.tune.cli import build_tune_group  # noqa: E402
-
-cli.add_command(build_tune_group(_tune_snapshot, lambda: []))
 
 from one_conv.live.cli import build_live_group  # noqa: E402
+
+
+def _teleport_transcript(address: str) -> dict:
+    """What `live teleport` reads from a session here: its tool calls, transcript file, handoff seed and last request."""
+    handle = _address_handle(address)
+    turns = _handle_iter_turns(handle, include_subagents=False)
+    blocks = [block for turn in turns for block in turn.blocks if block.get("type") == "tool_use"]
+    seed, _ = _port_seed_text(handle, False, False, 0, handoff.DEFAULT_BUDGET)
+    requests = [turn["text"] for turn in _handle_rendered_turns(handle, False, False, 0) if turn["role"] == "user"]
+    # The newest request is often the ask to teleport itself; the task is the one before it.
+    task = next((text for text in reversed(requests) if "teleport" not in text.lower()), requests[-1] if requests else "")
+    return {"blocks": blocks, "path": str(handle.path) if handle.path else None, "cwd": handle.project_cwd,
+            "seed": seed, "summary": " ".join(task.split())[:200]}
+
 
 # Hooks and extensions call back into this checkout through uv, whose script environment
 # survives dependency changes; the running interpreter's cached environment may not.
 _UV = shutil.which("uv")
 cli.add_command(build_live_group([_UV, "run", "--quiet", "--script", str(Path(__file__).resolve())] if _UV
-                                 else [sys.executable, "-O", str(Path(__file__).resolve())]))
+                                 else [sys.executable, "-O", str(Path(__file__).resolve())], _teleport_transcript))
 
 
-from one_conv.hr_cli import build_hr_group  # noqa: E402
+from one_conv.board_cli import build_board_group  # noqa: E402
 
-cli.add_command(build_hr_group())
+cli.add_command(build_board_group())
 
 
 @cli.command("mcp", epilog="\b\nExamples:\n  one-conv mcp\n  one-conv mcp --config")
@@ -4110,7 +4405,39 @@ def mcp_command(config):
             "command": sys.executable, "args": ["-O", str(Path(__file__).resolve()), "mcp"],
         }}}, indent=2))
         return
-    create_server().run(transport="stdio")
+    create_server(update_check.session_notice(STATE_DIR)).run(transport="stdio")
+
+
+@cli.command("update", epilog="\b\nExamples:\n  one-conv update\n  one-conv update --json\n  one-conv update --yes")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+@click.option("--yes", is_flag=True, help="Pull a git checkout of main. Without it, only reports.")
+def update_command(as_json, yes):
+    """Check GitHub for a newer one-conv, and pull it with --yes.
+
+    A git checkout compares its HEAD with GitHub's main; the Desktop extension its
+    version with the latest release. Other commands print the same notice at most
+    once a day; set ONE_CONV_NO_UPDATE_CHECK=1 to silence it. Restart running agents
+    after an update so their one-conv MCP server reloads.
+    """
+    status = update_check.check(STATE_DIR, force=True)
+    if as_json:
+        click.echo(json.dumps({**asdict(status), "outdated": status.outdated}))
+    elif status.kind == "copy":
+        click.echo(f"one-conv at {update_check.ROOT} is neither a git checkout nor the Desktop extension: "
+                   f"its version is unknown. Reinstall from https://github.com/{update_check.REPO} to get updates.")
+    elif not status.outdated:
+        click.echo(f"one-conv is up to date ({status.kind} {status.local[:12]}).")
+    else:
+        click.echo(update_check.notice(status).rsplit(" Tell the user", 1)[0])
+    if not yes or not status.outdated:
+        return
+    if status.kind != "git":
+        raise click.ClickException(f"Only a git checkout updates itself: {update_check.how_to_update(status)}")
+    try:
+        click.echo(update_check.pull())
+    except ValueError as error:
+        raise click.ClickException(str(error)) from None
+    click.echo("Updated. Restart running agents to reload the one-conv MCP server.")
 
 
 if __name__ == "__main__":

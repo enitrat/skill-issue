@@ -1,0 +1,30 @@
+// one-conv relay + conversation archive: the wire API of scripts/live-hub.py on Cloudflare.
+// Deploying to your own account from scratch: see README.md in this folder.
+//
+// Local:   npm ci && npx wrangler dev --local --var RELAY_ADMIN_TOKEN:<secret>
+// Deploy:  npx wrangler deploy   (secrets: RELAY_ADMIN_TOKEN, MCP_OWNER_PASSPHRASE via wrangler secret put)
+// Invite:  RELAY_ADMIN_TOKEN=<secret> uv run scripts/relay_admin.py --url https://<worker-url> invite <node>
+// Import:  RELAY_ADMIN_TOKEN=<secret> uv run scripts/import_archive.py --url https://<worker-url> --db archive.db
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "one-conv-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  // The guest page (src/share-page.html) is bundled as text; the Python relay serves the same file.
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY", "class_name": "Relay" },
+      { "name": "ARCHIVE_INDEX", "class_name": "ArchiveIndex" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay", "ArchiveIndex"] }],
+  // This deployment's bucket and KV namespace. Another Cloudflare account creates its own
+  // (README.md) and puts their names and id here.
+  "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "one-conv-archive" }],
+  // OAuth grants for the remote MCP connector; a new namespace would sign every connected app out.
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "718a87ea9b324606bac5e217a25b5d29" }],
+  // A chunk upload decompresses and hashes up to 16 MB of captures; the plan default would cut it off.
+  "limits": { "cpu_ms": 120000 },
+  "observability": { "enabled": true }
+}

@@ -70,6 +70,13 @@ def test_native_runtime_status_maps_conservatively(metadata, native, expected):
     assert codex_rpc._summary(metadata, THREAD)["status"] == expected
 
 
+@pytest.mark.parametrize("flags,expected", [(["waitingOnApproval"], "waiting"), (["waitingOnUserInput"], "waiting"),
+                                         ([], "busy")])
+def test_an_active_turn_held_on_the_human_is_waiting(metadata, flags, expected):
+    metadata["thread"]["status"] = {"type": "active", "activeFlags": flags}
+    assert codex_rpc._summary(metadata, THREAD)["status"] == expected
+
+
 @pytest.mark.parametrize("native,expected", [("active", "busy"), ("idle", "loaded")])
 def test_internal_child_idle_does_not_claim_autonomous_availability(metadata, native, expected):
     metadata["thread"].update(status={"type": native}, source={"subAgent": {"thread_spawn": {"agent_path": "/root/reviewer"}}})
@@ -159,7 +166,9 @@ def test_reader_refuses_mutating_or_history_requests(method, params):
 
 
 @pytest.fixture
-def lock(home):
+def lock(home, monkeypatch):
+    # A touched lock file stands for one a running Codex holds; test_codex_locks probes real ones.
+    monkeypatch.setattr(codex, "lock_held", lambda path: True)
     path = home / "thread-writer-locks" / (THREAD + ".lock")
     path.parent.mkdir()
     path.touch()
@@ -181,13 +190,6 @@ def test_daemon_only_live_thread_is_listed_without_lock(home, monkeypatch):
     assert codex.list_sessions()[0].id == CHILD
 
 
-def test_explicitly_stopped_thread_is_not_resurrected_by_daemon_memory(home, monkeypatch):
-    (home / "live").mkdir()
-    (home / "live/codex-stopped.json").write_text(json.dumps({CHILD: time.time()}))
-    monkeypatch.setattr(codex_rpc, "threads", lambda home: {CHILD: {"status": "busy", "title": "", "cwd": ""}})
-    assert codex.list_sessions() == []
-
-
 def test_native_context_does_not_replace_existing_user_title(home, lock, monkeypatch):
     (home / "session_index.jsonl").write_text(json.dumps({"id": THREAD, "thread_name": "User's chosen title"}) + "\n")
     monkeypatch.setattr(codex_rpc, "threads", lambda home: {THREAD: {"status": "busy", "title": "/root/reviewer", "cwd": ""}})
@@ -196,6 +198,7 @@ def test_native_context_does_not_replace_existing_user_title(home, lock, monkeyp
 
 @pytest.mark.parametrize("status", ["idle", "busy"])
 def test_native_runtime_session_still_delivers_to_codex_queue(monkeypatch, status):
+    monkeypatch.setattr(codex.attach, "exact_pane", lambda session: None)
     monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "Queued", ""))
     assert codex.deliver(LiveSession("codex", THREAD, status=status), "synthetic message") == "delivered"
 
