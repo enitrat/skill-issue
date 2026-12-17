@@ -1,36 +1,56 @@
 ---
 name: artifact-house-style
-description: The user's default look for HTML artifacts (claude.ai Artifacts, published pages, explainers, guides, reports, write-ups), from Zama's shared artifact style. Neutral near-white ground, near-black ink, Telegraf titles over Figtree text, thin rules, a grey side rail with the Zama mark, and Zama yellow at most once per page. Use whenever you write a page to publish as an artifact, unless the user asks for a different look or the page is a game or a one-screen app.
+description: The user's default look for HTML artifacts (claude.ai Artifacts, published pages, explainers, guides, reports, write-ups). A neutral design system: near-white page, Telegraf titles, Figtree text, a sticky top bar with section tabs, owner, status and date at the top, and one yellow element. Use whenever you write a page to publish as an artifact, unless the user asks for a different look or the page is a game or a one-screen app.
 ---
 
 # Artifact house style
 
-`template.html`, next to this file, is the user's chosen look for artifacts. It follows Zama's shared artifact style (https://claude.ai/artifact/ExTZa6qWoLyXagEqYFREz1), which takes its colors from the Super App design system. When you write an artifact, start from the template. It overrides the `artifact-design` skill's advice to invent a palette and type pairing for each subject. The rest of `artifact-design` still applies: the page contract, both themes, responsive layout, copy, and the publish check.
+`template.html` holds the design system: tokens, fonts and every piece below.
+It replaces `artifact-design`'s step of inventing a palette and type pairing;
+the rest of `artifact-design` still applies.
 
-## How to start a page
+## Start a page
 
-1. Copy the template to the new page's path: `cp <skill-dir>/template.html <scratchpad>/<name>.html`. Never retype the `@font-face` line or the rail's `<img>`. They hold the Telegraf font and the Zama mark as base64, and only render from that embedded data.
-2. Edit the copy. Keep the whole `<style>` block. Replace the placeholder content inside `.wrap`.
-3. Set `<title>`, the rail text (`Owner · Page title`, version), and the meta block (owner, status, date). Every artifact carries owner, status and date.
-4. Publish it with `claude-artifacts publish <file>`.
+1. `cp <skill-dir>/template.html <scratchpad>/<name>.html`. Never retype the
+   Telegraf `@font-face` lines: the fonts exist only as that base64.
+2. Keep the whole `<style>` block. Replace the content of `.bar`, `<main>` and
+   `<footer>`.
+3. Fill the page name in `.brand`, one tab per section, and the `.meta` row.
+4. Publish with `claude-artifacts publish <file>`.
 
 ## Rules
 
-- **Color.** Take every color from the tokens on `:root`. Neutral ground (`--paper`, `--card`, `--rail`), ink (`--ink`, `--ink2` for labels and secondary text), and `--rule` and `--frame` for lines. Zama yellow (`--y`) appears at most once per page, usually as the `.tag`. `--y-tint` is a highlight surface. `--good`, `--warn`, `--bad` and `--info` only mark states.
-- **Type.** Telegraf for titles and figures, 16px and up. Figtree for reading and UI text. JetBrains Mono only for code. Weights stop at 600. A muted `.eye` label sits above each title, in sentence case.
-- **Lines and shapes.** Thin 1px rules separate rows and sections. There are no shadows, except on the `.tag`. Framed things (code, figures, screenshots, callouts) use a 1px `--frame` border and 12px radius. Buttons use 8px. Chips are pills.
+- **Owner, status and date in `.meta`, always.** A reader decides who to ask
+  and whether the page is current before reading it.
+- **One yellow element per page:** `.btn.primary` for the main action or `.mark`
+  for the one highlight. Yellow is the only accent, so a second use makes the
+  reader choose between them.
+- **The h1 and `.lead` state the conclusion.** Background goes in later bands.
+- **State colors only on `.tag`, always with a word inside:** `ok` done, `warn`
+  at risk, `bad` blocked, `info` informational, plain `.tag` neutral. Color alone
+  fails for color-blind readers and in print.
+- **Mark unfinished work** with a tag: "Draft", "Proposal", "Not validated". An
+  untagged claim reads as decided.
+- **Colors come from tokens, never hex.** Each token holds its light and dark
+  value through `light-dark()`; a hex value breaks one theme.
+- **Weights stop at 600; paragraphs stay at 65ch.** Telegraf for titles, Figtree
+  for text, Geist Mono for code.
+- **Space on a 4px grid (8, 16, 24, 32). Radius 4px on controls, 12px on cards
+  and media, full on tags. Depth is `--shadow`, never a border thicker than 1px.**
 
-## What the template gives you
+## Pick the piece
 
-- **Shell**: a 72px `.rail` with the mark, the section name set vertically, and the version. Then `.wrap` holds `.top` (`.tag` or `.stamp` on the left, `.meta` on the right) and a `.hero` (eye, h1, `.lead`, optional `.ask` block). The rail disappears below 560px.
-- **Long pages**: `.doc` puts a sticky `nav.toc` ("On this page", with scrollspy) next to `main`. Below 980px it becomes the `.mobile-toc` disclosure.
-- **Components**: `section` with `.eye` and `h2`, `.two` columns, `.steps` and `.row` numbered rows, `.list` titled rows, `.cards`, `.step` big-numbered playbook steps, `.callout` (plain, or `good`, `warn`, `bad`, `info`), `.highlight`, `.frame` media frame with `.frame-head`, `.frame-body` and `.frame-foot`, `.btn`, `.chip`, `figure.code` (caption, Copy button, Prism highlighting), `.compare` before/after tabs, `.table-wrap` table, and `footer.end`.
+```
+New section?                    → section.band, alternating .band.alt, with .head (.kicker "N · Name", h2, optional .lead)
+Ordered steps or ranked items?  → ol.list (add h3 + p per item for titled items; .cols for two columns when items are short)
+One thing the reader must not miss? → .callout with a state .tag first
+A status per row?               → .card.table with a .tag in the status cell
+Code or a command?              → .card.code with the Copy button
+Screenshot, recording, diagram? → .frame; two to compare → .pair of figures, each figcaption led by a tag
+A self-contained unit (option, component, person)? → .card with h3 + p
+None of these                   → plain p and ul inside the band
+```
 
-## Adapting it
-
-- Use only the components the content needs. Delete the CSS for components you don't use only if the page gets large.
-- A short memo with no sections to navigate drops `nav.toc` and `.mobile-toc`, and uses `main` directly instead of `.doc`.
-- Drop `.ask` when the page asks the reader for nothing. Use `.stamp` instead of `.tag` for a status such as "Superseded".
-- When you add a component, build it in the same vocabulary: tokens only, thin rules, a muted label above, a 12px radius on anything framed, and no yellow.
-- Numbers on rows and steps appear only when the order matters.
-- To highlight another language, add its Prism component script after `prism-typescript`, pinned to version 1.29.0 (for example `prism-rust.min.js`).
+Delete the pieces the page does not use. A page with one section drops the
+section tabs and keeps `.brand`. A piece not listed here is built from the
+tokens, grid and radii above, with no yellow.
